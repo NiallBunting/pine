@@ -103,6 +103,8 @@ Every tool call passes through `coreExtension()` (`src/agents.ts`) and is classi
 
 ### Own memory, instructions, and skills after taint (`ownAsks`)
 
+With `security.askAccess` enabled in Safe or Manual mode, a non-main agent in an owner conversation can request a `write` or `edit` to the absolute path of the shared `USER.md`. This requires its own approval even if ordinary writes are allowed. **Always** applies to this file in this conversation only. Pine asks again after the first outside content if you approved before it arrived. Shell commands and other shared files get no extra access. Scheduled tasks follow `unattendedApproval`.
+
 In both **`safe` and `manual`** modes, once a conversation is tainted, the first `write`, `edit`, or `bash` touching `MEMORY.md`, `AGENTS.md`, `SOUL.md`, `TOOLS.md`, shared `AGENTS.md`/`TOOLS.md`/`USER.md` (main agent), or workspace skill folders (`ownDirs`) prompts once per conversation. Concurrent calls wait on one prompt.
 - **Yes**: opens all own files and skill folders until conversation reset (survives daemon restart; `/undo` of the tainting turn reverts it). `AGENTS.md`/`CLAUDE.md`/git hooks inside a skill folder stay closed even after Yes.
 - **No**: blocks further changes in the current turn; a later user message can prompt again. Timeout/no answer prompts again next call.
@@ -129,7 +131,7 @@ Configure under `"security"` in `pine.json` or in Desktop **Settings > Safety & 
 | `agent.approve` | `[]` | Tool/argument globs (`"bash:*git push*"`, `"send:telegram"`, `"mcp__cal__delete_*"`) that always prompt outside `bypass` (no "Always" option). |
 | `agent.approveWhenTainted` | `["publish_event", "send"]` | Tools treated as `send` (prompt after taint; owner-only `send` is `tell` and exempt). |
 | `agent.allowWhenTainted` | `[]` | Persistent tainted-run allowlist for `send`, `publish_event`, and non-app MCP tools (survives restarts and `fresh` sessions). Never bypasses critical commands, own files (`ownAsks`), `agent.approve`, MCP `approve: "always"`, `manual` mode, `delegate`, `ask_conversation`, `subscribe`, or sandbox boundaries. |
-| `agent.unattendedApproval` | inherits `security.unattendedApproval` | Per-agent override (`"deny"` or `"ask"`) for unattended background event approvals. |
+| `agent.unattendedApproval` | inherits `security.unattendedApproval` | Per-agent override (`"deny"` or `"ask"`) for unattended background event approvals. With `"deny"`, Pine blocks changes that need approval without asking you. Choose **Ask me** under the agent’s Permissions tab to receive a prompt. |
 
 ## Layers of defence
 

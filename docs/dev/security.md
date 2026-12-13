@@ -19,7 +19,10 @@ Every tool call passes the `tool_call` handler, in this order:
    holds only for the current run (`RunContext.ownRefused`, cleared when the owner steers in) so a
    later turn can ask again.
 4. File tools: `checkPath`; where the path is outside what the conversation has and `canAsk()`,
-   `seek` asks the owner (`outsidePath`, `grantPath`).
+   `seek` asks the owner (`outsidePath`, `grantPath`). With askAccess, a non-main agent
+   can request a write or edit to the exact home USER.md in a sandboxed owner turn.
+   Step 7 checks a separate `profile:USER.md` grant. Only the approved call gets
+   `profileWriteRoots`, with USER.md as the sole writable file.
 5. Shell in a sandbox: `named()` (`reaches` in `src/access.ts`) asks before the command; a `~`
    that means the owner's home is refused with the path written out.
 6. The browser's local addresses (`localTarget`, `allowLocal`) and app control (`appTarget`,
