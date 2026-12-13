@@ -61,7 +61,7 @@ by any model; typing an option name picks it; API key fields mask input):
 | Step | Options |
 |---|---|
 | **How should your agents run?** | **A subscription** (Claude, ChatGPT, GitHub Copilot), **An agent CLI (ACP)** (Antigravity, Gemini CLI, Claude Code, Codex, OpenCode; requires sandbox; [acp.md](acp.md)), **An API key** (Anthropic, OpenAI, Google Gemini, OpenRouter, xAI, or search all), or **A model on this computer**. |
-| **Which server?** (local) | Probes `127.0.0.1` for **Pinecone** (llama.cpp on `8080` + auto-adds its MCP server on `8090`), **llama.cpp**, **Ollama**, and **LM Studio**, or **Another address**. Prompts for key or context size if needed ([setup.md](setup.md)). |
+| **Which server?** (local) | Probes `127.0.0.1` for **Ping** (`7464` / `~/.ping`), **Pinecone** (llama.cpp on `8080` + auto-adds its MCP server on `8090`), **llama.cpp**, **Ollama**, and **LM Studio**, or **Another address**. Prompts for key or context size if needed ([setup.md](setup.md)). |
 | **API key / sign-in** | Browser OAuth (with device code copy if needed) or hidden key field stored in `~/.pine/auth.json` (unreadable by agents). |
 | **Default model** | Sets `defaults.model` (recommended model first, up to 4 alternatives, or full search), then hands off to the main agent. |
 
@@ -222,14 +222,24 @@ below the input before sending. Closing an unsent draft leaves no empty session 
 
 ### Question cards and approvals
 
-- **Question cards**: Open `question` calls render in a collapsible card above the input (capped in
-  height so the conversation stays visible on short windows; digits, arrows, Space, `↩` pick when
-  input is empty; multi-question paging with Next/Previous/Skip; fold with the corner chevron into
-  a compact summary bar showing the question, count/topic, and choices, or turn cards off in
-  Settings > General). Typing in the input answers in your own words.
-- **Grouped approvals**: Concurrent approvals in one conversation combine into one dialog (**N
-  approvals needed**) with `critical`, `after outside content`, and `for this conversation` badges,
-  **Allow all** (`a`, 0.5 s guard after new rows arrive), **Deny all** (`d`), and per-row controls.
+- **Inline approval and question rail**: Approvals, secret/token inputs, sign-in choices, and open
+  `question` calls share one collapsible rail above the composer rather than opening blocking modal
+  dialogs. When a single item is waiting, it renders as a standalone collapsible card; when two or
+  more wait together, each appears as a compact row in an accordion rail with one row expanded at a
+  time, capped at three visible rows (`+N more waiting` expands the rest) and a **Hide all**
+  collapse into a one-line summary bar. Settling one item expands the next automatically, and
+  collapsing or switching rows keeps drafted questionnaire answers intact. Single-key shortcuts
+  (`a`/`y`, `s`, `p`, `d`/`n`) work on plain approvals while the composer is empty or unfocused, and
+  expanded secret inputs save directly to `~/.pine/.env` while blocking pastes into the composer
+  below. Question cards can still be turned off in Settings > General, and typing in the composer
+  always answers in your own words.
+- **Attention drawer, background toasts, and OS notifications**: Waiting permissions, secret
+  requests, and questionnaires from any conversation collect in the **Attention** drawer (top-bar
+  bell or `⇧⌘N` / `Ctrl+Shift+N`), with bulk allow/deny for safe permissions. While you're looking
+  at a different session and the Attention drawer is closed, a brief corner toast also appears with
+  a **Review** button that jumps straight to that conversation (opening its tab if closed) with the
+  item expanded; nothing pops up for a conversation already visible on screen. Native OS
+  notifications fire when Pine is unfocused.
 
 ### Rich media, Mermaid, and image lightbox
 
@@ -361,13 +371,13 @@ skills, sources, schedules, routes, and machines.
 | Group | Page | What you configure |
 |---|---|---|
 | Core | `General` | **Appearance & conversations**: theme, window blur/backdrop & background opacity (macOS Off/Subtle/Medium/Strong, Windows 11 Off/Mica/Acrylic, Linux transparent compositor toggle), **Sidebar layout** (`Curved rail`/`Straight rail`/`Flush`), notifications, question cards, default worktree for repos, `ui.toolCalls`, `defaults.replySuggestions` (Tab-acceptable ghost follow-up replies in the composer). **App & pine**: updates, daemon status/restart, Keep pine running, `pine` CLI link, home folder, Worth a look (`pine check`). **Agent defaults**: `defaults.model`, `defaults.mode`, `defaults.thinking`. |
-| Core | `Models` | **Providers**: missing-model alerts, `defaults.model`, browser OAuth subscriptions, API keys, Hide/Show per provider (`providers.hidden`), local model servers (incl. Pinecone) with per-model concurrency (`limits.models`). **ACP**: install/sign-in/refresh/remove Agent Client Protocol CLIs ([acp.md](acp.md)). **Decision models**: typed-question models for routes. |
+| Core | `Models` | **Providers**: missing-model alerts, `defaults.model`, browser OAuth subscriptions, API keys, Hide/Show per provider (`providers.hidden`), collapsible local model servers (auto-detects Ping including offline `~/.ping` models, Pinecone, llama.cpp, Ollama, and LM Studio in **Connect a server**; per-server **Refresh** and **Remove**; per-model concurrency `limits.models`). **ACP**: install/sign-in/refresh/remove Agent Client Protocol CLIs ([acp.md](acp.md)). **Decision models**: typed-question models for routes. |
 | Core | `Agents` | Shared home instructions (`AGENTS.md`, `TOOLS.md`, `USER.md`) and per-agent pages with tabs: **Overview** (avatar/initials, name, model/reasoning, scroll behavior, `subagents.wait`, `standardSkills`, per-agent notifications, workspace & `designs/` path/clear), **Instructions** (`AGENTS.md`, `SOUL.md`, `TOOLS.md`, read-only `MEMORY.md`), **Permissions** (mode, shell net, built-ins, **Can read conversations from** (All agents or individual agents, plus any delegates), delegates, shared USER.md approval status, route `listen` list, extra folders), **Capabilities** (skills + writable skill folders, MCP, sources, schedules, routes), and **Cleanup** (per-agent overrides). |
 | Capabilities | `Tools & Web` | **Web search** (`defaults.search`, Brave/Keenable API keys validated on save), **Browser** (`defaults.browser`, browser install, Chrome/Brave/Edge extension), and shared **MCP servers** (+ **Agents' own** links). |
 | Capabilities | `Skills` | **Standard skills** (`defaults.standardSkills` for `~/.agents/skills` and project `.agents/skills` / `.claude/skills`), shared skills (create/edit/delete), and **Agents' own** links. |
 | Capabilities | `Extensions` | Installed extensions (check updates, install from npm/git/path, remove) and **In pi** migration list ([extensions.md](extensions.md)). |
 | Capabilities | `Events` | Sub-tabs for shared **Sources** (typed forms + secret fields, subscribe/remove), **Schedules**, and **Routes** (read-only if using advanced features). |
-| System | `Safety & Limits` | **Security & approvals** (`security.*`), **Limits & timeouts** (`limits.*`, `defaults.bashTimeoutSec`, `defaults.taskTimeoutSec`), and **More agent defaults** (`defaults.subagentWait`, `defaults.introduce`, goal/swarm judges). |
+| System | `Safety & Limits` | **Security & approvals** (`security.*`), **Saved permissions** (global and per-agent ordered `allow`/`ask`/`deny` rules), **Limits & timeouts** (`limits.*`, `defaults.bashTimeoutSec`, `defaults.taskTimeoutSec`), and **More agent defaults** (`defaults.subagentWait`, `defaults.introduce`, goal/swarm judges). |
 | System | `Storage` | **Disk usage**: per-agent breakdown (conversations, sub-agent history, workspace, **designs**, temp, caches, trash) with **Clear** (incl. Designs), **Tidy now**, **Review workspaces**, pine DB/log, and abandoned worktrees (Fold/Discard). **Trash**: inspect/restore/delete `~/.pine/trash/<agent>`. **Cleanup rules**: global `cleanup.*` rules including `cleanup.designDays` ([cleanup.md](cleanup.md)). |
 | System | `Environments` | Switch, save, add, or forget local pine homes and SSH/WSL machines. |
 | System | `Browser access` | Local desktop only: paired mobile/web devices, Bonjour discovery, and TURN relay. |

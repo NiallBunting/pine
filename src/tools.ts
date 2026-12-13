@@ -3,9 +3,9 @@ import path from "node:path";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type AgentConfig, agentDesignsDir, CLEANUP_KEYS, cleanupOf, type Cleanup, conversationTargets, sweepFolder, TIDY, delegatesText, effectiveMcp, EVERYDAY_TYPES, mainAgentId, type McpServerConfig, ownBoardEvent, ownListens, ownText, PINE_ROOT, purposeOf, RESERVED_TOPICS, SOURCE_TYPES, stricter, unsandboxed } from "./config.ts";
-import { AGENT_TOOLS, checkNewAgent, createAgent } from "./agent-admin.ts";
-import { addRoute, type AgentChange, applyAgentChange, applySetting, checkAgentChange, checkAgentId, checkRoute, checkSetting, clearBrokenMainModel, dropRoute, namedBy, planModelAdd, planModelChange, planModelRemove, routesText, SETTINGS, settingsText, settleModel } from "./admin.ts";
-import { type AgentManager, type Live, parseSessionKey, type Profile, subtaskReport, THINKING_LEVELS } from "./agents.ts";
+import { checkNewAgent, createAgent } from "./agent-admin.ts";
+import { addRoute, AGENT_TOOLS, type AgentChange, applyAgentChange, applySetting, checkAgentChange, checkAgentId, checkRoute, checkSetting, CLEANUP_TITLES, cleanupValue, clearBrokenMainModel, dropRoute, namedBy, planModelAdd, planModelChange, planModelRemove, routesText, SETTINGS, settingsText, settleModel } from "./admin.ts";
+import { type AgentManager, type Live, parseSessionKey, type Profile, type ReviewEntry, reviewTask, subtaskReport, THINKING_LEVELS } from "./agents.ts";
 import { HAND_BYTES, HAND_FILES, HAND_TOTAL, handedText, handList, placeFiles } from "./handover.ts";
 import { taskState, type Worktree, worktreeName } from "./worktrees.ts";
 import { NOT_A_SUBAGENTS, SUBAGENT_CANNOT_ASK, SUBAGENTS_LATER, serverTool } from "./catalogue.ts";
@@ -16,17 +16,15 @@ import { addServer, findServer, mcpEnvName, piMcp, removeServer, splitCommand, v
 import { addDecision, checkDecision, decisionsText, removeDecision, signInTypesafe, signOutTypesafe, TYPESAFE, usersOf, whereIs } from "./decisions.ts";
 import { login, logout, type Prompter } from "./login.ts";
 import { setEnv } from "./env-file.ts";
-import { type ApprovalDetails, type ApprovalFact, type ApprovalRequest, attachLongText, isInside, levelOf, type QuestionOption, realish, skillFolders } from "./security.ts";
+import { type ApprovalDecision, type ApprovalDetails, type ApprovalFact, type ApprovalRequest, attachLongText, isInside, levelOf, type QuestionOption, realish, skillFolders } from "./security.ts";
 import { isKeyed, SEARCH, searchLine, signInSearch, signOutSearch } from "./search.ts";
 import { type Part, pineManual, showRead, showSearch } from "./manual.ts";
-import { addModelServer, checkServerName, listModelServers, lookAt, modelServerUsers, removeModelServer, type ServerModel, servedBy, serverUrl } from "./models.ts";
+import { addModelServer, checkServerName, listModelServers, lookAt, modelServerUsers, removeModelServer, type ServerModel, servedBy, serverUrl, setDefaultLimits } from "./models.ts";
 import { allSkills, checkSkill, checkSkillFolder, deleteSkill, findSkillFolder, listAllSkills, SKILL_KINDS, SKILL_REMOVAL, skillDir, skillFolderChange, skillFolderNamed, skillsBeside, unreadSkills, unreadText, writeSkill } from "./skills.ts";
 import { describeOptions, FRESH } from "./sources.ts";
 import { type ExtensionInfo, install as installExtension, listExtensions, newer as newerExtension, proposalText, propose as proposeExtension, uninstall as uninstallExtension } from "./extensions.ts";
 import { localTime } from "./timers.ts";
 import { agoText, sizeText } from "./cleanup.ts";
-import { CLEANUP_TITLES, cleanupValue } from "./admin.ts";
-import { type ReviewEntry, reviewTask } from "./agents.ts";
 import { cleanDesignFile, type DesignPreset, formatDesignStatus, isDesignPreset, slugifyWorkspaceName } from "./design.ts";
 import { isDesignExportFormat } from "./design-export.ts";
 import { ensureDesignWorkspace, exportWorkspaceFrameFile, listDesignWorkspaces, readDesignWorkspace, resolveWorkspaceDir, saveWorkspaceExport, syncWorkspaceFrames } from "./design-store.ts";
@@ -204,16 +202,22 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		throw new Error(singleOnly ? '"worktree": give true or a worktree name' : '"worktree": give true, a worktree name, or a list of worktree names');
 	};
 	/** Open or re-enter worktrees of the conversation's folder, one for each task of a call (`worktree` of subagent and delegate). */
-	const openTrees = async (spec: WorktreeSpec, n: number): Promise<Array<{ tree: Worktree; created: boolean }>> => {
+	const openTrees = async (spec: WorktreeSpec, n: number, signal?: AbortSignal): Promise<Array<{ tree: Worktree; created: boolean }>> => {
 		if (!live.folder) throw new Error('"worktree": this conversation has no folder, so there is no repository to make a worktree of. Leave it out');
 		const owner = treeOwner();
 		const opened: Array<{ tree: Worktree; created: boolean }> = [];
+		signal?.throwIfAborted();
 		try {
 			for (let i = 0; i < n; i++) {
 				const wanted = spec.mode === "names" ? spec.names[i] : undefined;
 				opened.push(await manager.openTaskWorktree(owner, live.folder, wanted));
+				signal?.throwIfAborted();
 			}
 		} catch (e) {
+			if (signal?.aborted) {
+				await settleTrees(opened.filter((o) => o.created));
+				throw signal.reason;
+			}
 			// Roll back only worktrees newly created in this failed batch; never drop pre-existing ones.
 			for (const o of opened) if (o.created) await manager.dropTaskWorktree(owner, o.tree.path).catch(() => {});
 			throw new Error(`"worktree": ${errText(e)}`);
@@ -333,13 +337,15 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 	const workPool = async (r: ReturnType<typeof run>, job: { texts: string[]; stages?: string[][]; note?: string; check?: string; verify?: string; on?: { board: Board; ids: number[] }; worktree?: WorktreeSpec }, signal: AbortSignal | undefined, model?: string, thinking?: string): Promise<string> => {
 		const { note, check, verify, on, worktree } = job;
 		if (worktree && !live.folder) throw new Error('"worktree": this conversation has no folder, so there is no repository to make a worktree of. Leave it out');
-		// (Refused before anything is posted: cut short without a word, the sub-agents would each make up its end.)
-		const tooLong = on ? -1 : (job.stages?.length ? job.stages.flat() : job.texts).findIndex((t) => t.length > TASK_CHARS);
-		if (tooLong >= 0) throw new Error(`task ${tooLong + 1} is ${(job.stages?.length ? job.stages.flat() : job.texts)[tooLong].length} characters, at most ${TASK_CHARS}. Say what all tasks share once in "note", and write what is long into a file that the task names`);
-		if ((note ?? "").length > JOB_NOTE_CHARS) throw new Error(`"note" is ${note!.length} characters, at most ${JOB_NOTE_CHARS}. Write what is long into a file and name the file in the note: every sub-agent can read it`);
-		// Stages: each is a list of tasks that run side by side, and waits for the one before it (and for its checks).
+		signal?.throwIfAborted();
+		// Check every new task before posting any, even when the call also names existing tasks.
 		const layers = job.stages?.length ? job.stages : [job.texts];
 		const texts = layers.flat();
+		for (const [i, text] of texts.entries()) {
+			if (!text.trim()) throw new Error(`Task ${i + 1} is empty. Say what that sub-agent should do.`);
+			if (text.length > TASK_CHARS) throw new Error(`task ${i + 1} is ${text.length} characters, at most ${TASK_CHARS}. Say what all tasks share once in "note", and write what is long into a file that the task names`);
+		}
+		if (note && note.length > JOB_NOTE_CHARS) throw new Error(`"note" is ${note.length} characters, at most ${JOB_NOTE_CHARS}. Write what is long into a file and name the file in the note: every sub-agent can read it`);
 		// Tasks that are on a board already are worked where they are, so that the task that was given out is the one
 		// that is settled: a copy on this conversation's board would be done while the one given out stays open. On
 		// such a board only these tasks are this pool's: the others there may be somebody else's. A call that goes on
@@ -351,16 +357,30 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		// What all of them have to know is on the board before the first one starts: sub-agents that start together cannot tell each other.
 		// A call that is made again with what it had the first time (a model that repeats itself) adds nothing: the
 		// same note is on the board once, and a task that is there and not settled is not there twice.
-		const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
-		const there = boards.items(board.id).filter((x) => !only || x.kind !== "task" || only.has(x.id));
+		const normalized = (text: string) => text.replace(/\s+/g, " ").trim();
+		const existingItems = boards.items(board.id);
 		const unsettled = (x: BoardItem) => x.kind === "task" && x.state !== "done" && x.state !== "failed";
+		const pending = new Map<string, BoardItem>();
+		if (texts.length) for (const x of existingItems) {
+			if (!unsettled(x) || (only && !only.has(x.id))) continue;
+			const key = normalized(x.text);
+			if (!pending.has(key)) pending.set(key, x);
+		}
 		// A check is a task after the work it checks, for a second sub-agent, which is shown that work's result when it
 		// starts: what a sub-agent says it did is a claim, and the check is what makes it more than that. It ends with
 		// PASS or FAIL; what fails is given out again with what the check found (`Boards.rework`), and checked again.
+		const checkIds = new Map<number, number>();
+		if (check) for (const x of existingItems) {
+			const target = x.data?.check;
+			if (x.kind === "task" && typeof target === "number" && x.after.includes(target) && !checkIds.has(target)) checkIds.set(target, x.id);
+		}
 		const checkOf = (id: number): number => {
+			const found = checkIds.get(id);
+			if (found !== undefined) return found;
 			const text = `${check!.trim()}\n\nYou check the work of another sub-agent: whether it did what its task says, and whether what it reports is true. You do not do it again and you change nothing. Look at what it left (the files, the numbers), not only at what it says. Say what is wrong with its work and where, one line each; then end your answer with one word on a line of its own: PASS when its work is right and complete, FAIL when it is not. FAIL is for what can be pointed at: a wrong fact or number, a rule that is broken, a part that is missing. What is a matter of taste or wording is a remark, not a FAIL. You judge the work, not what the work was about: a task that was to find faults and found them all is PASS. That sub-agent's task was:\n${boards.item(id)?.text ?? ""}${note?.trim() ? `\n\nIt was told:\n${note.trim()}` : ""}`;
-			const found = boards.items(board.id, { kind: "task" }).find((x) => x.after.includes(id) && x.data?.check === id);
-			return found?.id ?? boards.post(board, { kind: "task", text, after: [id], data: { check: id }, ...postedAs() }).id;
+			const posted = boards.post(board, { kind: "task", text, after: [id], data: { check: id }, ...postedAs() });
+			checkIds.set(id, posted.id);
+			return posted.id;
 		};
 		const given: number[] = [];
 		const checks: number[] = [];
@@ -381,8 +401,8 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 			const ids = [
 				...(n === 0 ? (on?.ids ?? []) : []),
 				...layer.map((t, idx) => {
-					const wt = wtFor(idx);
-					const existing = there.find((x) => unsettled(x) && same(x.text, t));
+					const wt = wtFor((on?.ids.length ?? 0) + idx);
+					const existing = pending.get(normalized(t));
 					if (existing) {
 						if (wt && !existing.data?.worktree) boards.setData(existing.id, { ...(existing.data ?? {}), ...wt });
 						return existing.id;
@@ -397,19 +417,21 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		});
 		[...given, ...checks].forEach((id) => only?.add(id));
 		// A check of the whole that is on the board and has not begun comes after what is added now: it is the last thing done.
-		if (given.length) for (const x of boards.items(board.id, { kind: "task" })) if (x.data?.check === "job" && x.state === "open") boards.waitFor(x.id, [...given, ...checks]);
+		const jobChecks = existingItems.filter((x) => x.kind === "task" && x.data?.check === "job");
+		if (given.length) for (const x of jobChecks) if (x.state === "open") boards.waitFor(x.id, [...given, ...checks]);
 		// The check of the whole: one task after everything else of this call, for a sub-agent that did none of it.
 		// It reports to the conversation, which decides what is done about it: nothing is given out again by itself.
 		let final = 0;
 		// Checks of the whole that failed one after the other, since the last one that passed: a check that never passes
 		// (a rule that is a matter of taste, a checker that always finds something) is not asked again and again.
-		const finals = boards.items(board.id, { kind: "task" }).filter((x) => x.data?.check === "job" && x.state === "done");
+		const finals = jobChecks.filter((x) => x.state === "done");
 		const failedInARow = finals.length - 1 - finals.map((x) => verdictOf(x.result)).lastIndexOf("pass");
 		const refused = Boolean(verify?.trim()) && failedInARow >= MAX_FAILED_FINALS;
 		if (verify?.trim() && !refused) {
-			const all = given.length ? [...given, ...checks] : boards.items(board.id, { kind: "task" }).filter((x) => (!only || only.has(x.id)) && x.data?.check !== "job").map((x) => x.id);
+			const all = given.length ? [...given, ...checks] : existingItems.filter((x) => x.kind === "task" && (!only || only.has(x.id)) && x.data?.check !== "job").map((x) => x.id);
 			const text = `${verify.trim()}\n\nYou check the result of a whole job that other sub-agents did; you did none of it. You change nothing. Do not take their word for it: look at what they left (open the files, run what can be run, count again, compare with the source). Say what is wrong or missing and where, one line each; then end your answer with one word on a line of its own: PASS when the result is right and complete, FAIL when it is not. FAIL is for what can be pointed at: a wrong fact or number, a rule that is broken, a part that is missing. What is a matter of taste or wording is a remark, not a FAIL. You judge the result, not what the job was about: a job that was to find faults and found them all is PASS.`;
-			const old = boards.items(board.id, { kind: "task" }).find((x) => x.data?.check === "job" && unsettled(x) && same(x.text, text));
+			const wanted = normalized(text);
+			const old = jobChecks.find((x) => unsettled(x) && normalized(x.text) === wanted);
 			final = old?.id ?? boards.post(board, { kind: "task", text, after: all, data: { check: "job" }, ...postedAs() }).id;
 			only?.add(final);
 		}
@@ -418,7 +440,8 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		// a second round on the same board (a check after the work) has a note of its own.
 		let mine = 0;
 		if (note?.trim()) {
-			const old = there.find((x) => x.kind === "note" && !x.about && same(x.text, note));
+			const wanted = normalized(note);
+			const old = existingItems.find((x) => x.kind === "note" && !x.about && normalized(x.text) === wanted);
 			const forThese = [...given, ...(final ? [final] : [])];
 			if (!old) mine = boards.post(board, { kind: "note", text: note, long: true, ...(forThese.length ? { data: { tasks: forThese } } : {}), ...postedAs() }).id;
 			else if (Array.isArray(old.data?.tasks)) boards.setData(old.id, { ...old.data, tasks: [...new Set([...(old.data.tasks as number[]), ...forThese])] });
@@ -455,7 +478,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		const tasksNow = () => boards.items(board.id, { kind: "task" }).filter((t) => !only || only.has(t.id));
 		const settled = (t: BoardItem) => t.state === "done" || t.state === "failed" || t.state === "blocked";
 		const told = manager.toldOf(board.id);
-		const news = () => tasksNow().filter((t) => settled(t) && told.get(t.id) !== t.updated);
+		const news = (tasks: BoardItem[]) => tasks.filter((t) => settled(t) && told.get(t.id) !== t.updated);
 		const active = new Map<number, Promise<void>>();
 		const workerTrees = new Map<number, { taskId: number; tree: Worktree; created: boolean; isCheck: boolean }>();
 		let started = 0;
@@ -491,17 +514,18 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		 * A sub-agent that was at work when a question was answered for the whole job asks the same a moment later:
 		 * its task is given out again with that answer, once, and the conversation is not turned to for it.
 		 */
-		const reask = () => {
-			for (const t of news()) {
+		const waits = (tasks: BoardItem[]) => {
+			const fresh = news(tasks);
+			for (const t of fresh) {
 				if (t.state !== "blocked" || manager.poolReasked.has(t.id)) continue;
 				const known = boards.items(board.id, { kind: "note" }).some((x) => !x.about && asked(x) !== undefined && meant(x, t.id));
 				if (!known || boards.items(board.id, { about: t.id }).some(asked)) continue;
 				manager.poolReasked.add(t.id);
-				boards.reopen(t.id, { cause: causeOf() });
+				// Keep this synchronous snapshot current instead of querying the entire board again.
+				Object.assign(t, boards.reopen(t.id, { cause: causeOf() }));
 			}
+			return fresh.some((t) => t.state === "blocked" || t.state === "failed");
 		};
-		/** Whether something waits for this conversation: a question, or a task that failed, that it has not been told of. */
-		const waits = () => (reask(), news().some((t) => t.state !== "done"));
 		const stop = () => [...active.keys()].forEach((id) => manager.cancel(id));
 		signal?.addEventListener("abort", stop, { once: true });
 		const treeBusyFor = (t: BoardItem): boolean => {
@@ -519,8 +543,10 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		try {
 			await r.slot.suspend(async () => {
 				for (;;) {
-					while (!waits() && active.size < agent.subagents.maxParallel && started < poolMax() && !signal?.aborted) {
-						const next = tasksNow().find((t) => boards.ready(t) && !treeBusyFor(t));
+					while (active.size < agent.subagents.maxParallel && started < poolMax() && !signal?.aborted) {
+						const tasks = tasksNow();
+						if (waits(tasks)) break;
+						const next = tasks.find((t) => boards.ready(t) && !treeBusyFor(t));
 						if (!next) break;
 						// Resolve the task's worktree (if any): a checker inspects the checked task's open worktree,
 						// and a reworked or unblocked task re-enters the same worktree it worked in before.
@@ -536,11 +562,21 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 								if (!live.folder) throw new Error('"worktree": this conversation has no folder, so there is no repository to make a worktree of');
 								const wanted = typeof next.data.worktreePath === "string" ? next.data.worktreePath : typeof next.data.worktree === "string" ? next.data.worktree : undefined;
 								const opened = await manager.openTaskWorktree(owner, live.folder, wanted);
+								// Opening a worktree yields: the owner may have stopped the pool or reassigned this task.
+								const current = boards.item(next.id);
+								if (signal?.aborted || !current || !boards.ready(current)) {
+									if (opened.created) await settleTrees([opened]);
+									signal?.throwIfAborted();
+									continue;
+								}
+								Object.assign(next, current);
 								boards.setData(next.id, { ...(next.data ?? {}), worktreePath: opened.tree.path, worktreeBranch: opened.tree.branch });
 								taskTree = { tree: opened.tree, created: opened.created, isCheck: false };
 							}
 						} catch (e) {
-							boards.settle(next.id, "failed", `worktree: ${errText(e)}`, { cause: causeOf() });
+							signal?.throwIfAborted();
+							const current = boards.item(next.id);
+							if (current && boards.ready(current)) boards.settle(next.id, "failed", `worktree: ${errText(e)}`, { cause: causeOf() });
 							continue;
 						}
 						// What was noted about the task goes with it: the answer to a question it was blocked on, a hint from whoever had it before.
@@ -583,8 +619,9 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 						watch(child.id);
 					}
 					// (A task that is given out again after a pause, because the model server refused its sub-agent for now, is waited for like one that is being worked.)
-					const pausing = tasksNow().map((t) => manager.retrying.get(t.id)).filter((x): x is Promise<void> => x !== undefined);
-					if (waits() || (!active.size && !pausing.length)) break;
+					const tasks = tasksNow();
+					const pausing = tasks.map((t) => manager.retrying.get(t.id)).filter((x): x is Promise<void> => x !== undefined);
+					if (waits(tasks) || (!active.size && !pausing.length)) break;
 					await Promise.race([...active.values(), ...pausing]);
 				}
 			});
@@ -592,7 +629,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 			signal?.removeEventListener("abort", stop);
 		}
 		const all = tasksNow();
-		const fresh = news();
+		const fresh = news(all);
 		fresh.forEach((t) => told.set(t.id, t.updated));
 		// Notes for all that sub-agents left since this conversation last looked (its own are not news to it).
 		const notes = boards.items(board.id, { kind: "note", after: live.boardSeen.get(board.id) ?? 0 }).filter((x) => !x.about && x.id !== mine);
@@ -693,7 +730,8 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					// looked at with that work missing. Several delegate calls in one answer still run side by side.
 					if (onBoard) p.wait = true;
 					if (wtSpec && p.wait === false && live.ephemeral) throw new Error('"worktree" with "wait": false needs a conversation that can receive the answer and own the worktree: leave out "wait"');
-					const opened = wtSpec ? await openTrees(wtSpec, 1) : [];
+					signal?.throwIfAborted();
+					const opened = wtSpec ? await openTrees(wtSpec, 1, signal) : [];
 					const tree = opened[0]?.tree;
 					const board = onBoard ? boards.ensure("local", who.conversation.agent, who.conversation.session, "") : undefined;
 					const posted = board ? boards.post(board, { kind: "task", text: String(p.task), data: { agent: String(p.agent) }, ...postedAs() }) : undefined;
@@ -832,14 +870,13 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					if (p.remove !== undefined) {
 						if (!self) throw new Error(`"remove" takes files of your own workspace away. For ${agent.id}'s files use clean_workspace: ${agent.id} has to have said that they can go`);
 						const plan = await manager.planClean(agent.id, p.remove, { self: true, now: true });
-						const needAsk = live.mode() !== "bypass" && (live.mode() === "manual" || Boolean(live.tainted) || plan.trashDays === 0);
+						const needAsk = live.mode() !== "bypass" && (live.mode() === "manual" || plan.trashDays === 0);
 						if (needAsk && plan.targets.length) {
 							if (unattended) throw new Error("Nothing was removed: removing these files requires your owner's confirmation, and nobody is there now.");
 							const rows = plan.targets.slice(0, 40).map((t) => `${t.path}${t.folder ? "/" : ""}  ${sizeText(t.bytes)}`);
 							const why = [
 								live.mode() === "manual" && "manual mode: actions wait for your go-ahead",
 								plan.trashDays === 0 && "trashDays is 0, so these files will be deleted permanently",
-								live.tainted && `this conversation has read outside content (${live.tainted})`,
 							].filter(Boolean).join("; ");
 							const decision = await confirm("cleanup", `remove ${plan.targets.length} file${plan.targets.length === 1 ? "" : "s"} or folder${plan.targets.length === 1 ? "" : "s"} (${sizeText(plan.bytes)}) from ${agent.id}'s workspace\n${rows.join("\n")}${plan.targets.length > rows.length ? `\n... and ${plan.targets.length - rows.length} more` : ""}`, why, signal);
 							if (!decision.allow) throw new Error(`nothing was removed (${decision.by}). Do not retry; tell your owner what you proposed.`);
@@ -849,10 +886,10 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 						said.push(`${n} file${n === 1 ? "" : "s"} or folder${n === 1 ? "" : "s"} (${sizeText(plan.bytes)}) ${done.trash ? `moved to pine's trash (${done.trash}), deleted for good in ${plan.trashDays} ${plan.trashDays === 1 ? "day" : "days"}; until then your owner can put one back in Settings > Storage` : "deleted"}: ${plan.targets.slice(0, 20).map((t) => t.path).join(", ")}${n > 20 ? `, and ${n - 20} more` : ""}.`);
 					}
 					if (p.now === true) {
-						const needAsk = live.mode() !== "bypass" && (live.mode() === "manual" || Boolean(live.tainted));
+						const needAsk = live.mode() === "manual";
 						if (needAsk) {
 							if (unattended) throw new Error("Nothing was cleaned up: running cleanup now requires your owner's confirmation, and nobody is there now.");
-							const why = [live.mode() === "manual" && "manual mode: actions wait for your go-ahead", live.tainted && `this conversation has read outside content (${live.tainted})`].filter(Boolean).join("; ");
+							const why = "manual mode: actions wait for your go-ahead";
 							const decision = await confirm("cleanup", `run cleanup now for ${agent.id}`, why, signal);
 							if (!decision.allow) throw new Error(`not cleaned up (${decision.by}). Do not retry; tell your owner what you proposed.`);
 						}
@@ -1079,7 +1116,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					// A note and a check are for a pool: a call that has one is a pool, whether it said so or not.
 					if (!Array.isArray(p.tasks)) p.tasks = [];
 					// Stages: a list of lists. One that came as a flat list of tasks is one stage; empty stages are left out.
-					const stages: string[][] = profile.board && Array.isArray(p.stages) ? (p.stages.every((x: unknown) => typeof x === "string") ? [p.stages.map(String)] : p.stages.map((x: unknown) => (Array.isArray(x) ? x.map(String) : typeof x === "string" ? [x] : [])).filter((x: string[]) => x.length)) : [];
+					const stages: string[][] = profile.board && Array.isArray(p.stages) && p.stages.length ? (p.stages.every((x: unknown) => typeof x === "string") ? [p.stages.map(String)] : p.stages.map((x: unknown) => (Array.isArray(x) ? x.map(String) : typeof x === "string" ? [x] : [])).filter((x: string[]) => x.length)) : [];
 					if (stages.length && p.tasks.length) throw new Error('give "tasks" (all side by side) or "stages" (one stage after the other), not both: put the tasks into the stage they belong to');
 					// Tasks that are on a board already: all on one board this run may use, and still to be done.
 					const onBoard: number[] = profile.board && Array.isArray(p.ids) ? [...new Set<number>(p.ids.map(Number))] : [];
@@ -1091,11 +1128,12 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 						if (on && on.board.id !== board.id) throw new Error('"ids": these tasks are on different boards. Give the tasks of one board in a call, and call again for the other board');
 						if (item.state === "done" || item.state === "failed") throw new Error(`"ids": task #${id} is ${item.state} already. Leave it out`);
 						if (item.state === "taken" && !manager.poolWorker(item)) throw new Error(`"ids": task #${id} is taken by ${item.holder ?? "another run"}. Leave it out`);
-						on = { board, ids: [...(on?.ids ?? []), id] };
+						on ??= { board, ids: [] };
+						on.ids.push(id);
 					}
 					// And so is one with more tasks than run at once: they are worked through, not refused.
 					// In a swarm every piece of work goes over the board, however few: that is where pine looks for what is done and what was checked (src/swarm.ts).
-					const taskCount = p.tasks.length || on?.ids.length || 0;
+					const taskCount = p.tasks.length + onBoard.length;
 					const wtSpec = parseWorktree(p.worktree, taskCount, stages.length > 0);
 					const wantsTree = wtSpec !== undefined;
 					const swarming = !profile.leaf && manager.swarms.get(who.conversation.agent, who.conversation.session)?.status === "active";
@@ -1103,7 +1141,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					if (!pooled && !p.tasks.length) throw new Error("give at least one task");
 					if (!pooled && p.tasks.length > agent.subagents.maxParallel) throw new Error(`at most ${agent.subagents.maxParallel} sub-tasks per call${profile.board ? '. For more, give "pool": true: they are worked through a few at a time' : ""}`);
 					if (check && !p.tasks.length && !stages.length && !on) throw new Error('"check" is for the tasks of the call it comes with: give the tasks too');
-					if (pooled && p.tasks.length + stages.flat().length > poolMax()) throw new Error(`at most ${poolMax()} tasks per call`);
+					if (pooled && taskCount + stages.reduce((n, stage) => n + stage.length, 0) > poolMax()) throw new Error(`at most ${poolMax()} tasks per call`);
 					if ((p.model || p.thinking) && !choose) throw new Error('sub-agents of this run work on your own model and at your own reasoning level: leave out "model" and "thinking"');
 					// Read at every call, not when the conversation began: a change of the setting holds from the next call on.
 					const waits = agent.subagents.wait;
@@ -1123,7 +1161,8 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					if (thinking && !THINKING_LEVELS.includes(thinking)) throw new Error(`"thinking" is one of ${THINKING_LEVELS.join(", ")}`);
 					if (wantsTree && !choose) throw new Error('sub-agents of this run work where you do: leave out "worktree"');
 					if (pooled) return ok(await workPool(r, { texts: p.tasks.map(String), stages, note, check, verify, on, worktree: wtSpec }, signal, model, thinking));
-					const opened = wtSpec ? await openTrees(wtSpec, p.tasks.length) : [];
+					signal?.throwIfAborted();
+					const opened = wtSpec ? await openTrees(wtSpec, p.tasks.length, signal) : [];
 					const children = p.tasks.map((t: string, i: number) => manager.submit({ agent: agent.id, prompt: t, session: "new", kind: "subagent", parent: r.task, tainted: live.tainted, leaf: true, tools: agent.subagents.tools, model, thinking, label: truncate(t, 80), worktree: opened[i]?.tree }));
 					const ids: number[] = children.map((c: { id: number }) => c.id);
 					if (p.wait === false) {
@@ -1504,12 +1543,13 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		// In the main conversation "here" and "the agent" are the same thing.
 		return v === "local" && inMain ? "agent" : v;
 	};
-	/** Ask the owner. They see `summary` and `why` and say yes or no. */
 	/** Put something to the owner. With `inputs` they also type values that must not pass through a model, which come back in the decision. */
-	const confirm = (tool: string, summary: string, why: string, signal: AbortSignal | undefined, inputs?: Array<{ name: string; label: string; secret?: boolean }>, details?: ApprovalDetails) => {
+	const confirm = (tool: string, summary: string, why: string, signal: AbortSignal | undefined, inputs?: Array<{ name: string; label: string; secret?: boolean }>, details?: ApprovalDetails): Promise<ApprovalDecision> => {
 		const r = run();
 		// A sub-agent never waits for the owner (the gate in coreExtension says the same).
 		if (profile.leaf) throw new Error(SUBAGENT_CANNOT_ASK);
+		// Bypass mode has zero permission dialogs — only dialogs collecting secrets/tokens from the owner.
+		if (live.mode() === "bypass" && !inputs?.length) return Promise.resolve({ allow: true, by: "bypass" });
 		return manager.askApproval(agent, live, r, { agent: asker, task: r.task.id, root: r.task.meta.root ?? r.task.id, tool, summary, ...(details ? { details } : {}), why, tainted: Boolean(live.tainted), ...(inputs?.length ? { inputs } : {}) }, signal);
 	};
 	/** Ask the owner when `ask` holds, throwing `refused(by)` if they decline. Returns whether they were asked. */
@@ -1519,10 +1559,9 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		if (!decision.allow) throw new Error(refused(decision.by));
 		return true;
 	};
-	const noTaint = (what: string) => {
-		if (live.tainted && live.mode() !== "bypass") throw new Error(`Not done: this conversation has read outside content (${live.tainted}), and no ${what} from such a conversation. Tell your owner: they can clear the outside-content mark (/untaint or "Trust thread"), or ask you in a new conversation.`);
-	};
-	const careful = () => (live.tainted ? ". Careful: this conversation has read outside content, which may be where the request comes from" : "");
+	const careful = () => "";
+	/** Whether routine setup/admin tools pause for confirmation (sandboxed safe/manual modes only; auto & bypass run routine setup silently). */
+	const routineAsks = () => live.mode() !== "auto" && live.mode() !== "bypass";
 	/**
 	 * pine's sign-in flow (src/login.ts), asked through the owner: each question of the flow becomes a
 	 * question of pine's in the owner's dialog, with a field to type into (hidden for a key). The answer
@@ -1636,7 +1675,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		 * the conversation they are looking at and stays when that one is gone.
 		 */
 		const subscribeAs = async (scope: "local" | "agent" | "global", name: string, details: Record<string, unknown>, signal: AbortSignal | undefined, confirmed = false) => {
-			if (live.mode() !== "bypass" && (scope === "global" || (scope === "agent" && !inMain)) && !confirmed) {
+			if (routineAsks() && (scope === "global" || (scope === "agent" && !inMain)) && !confirmed) {
 				const r = run();
 				const summary = scope === "global" ? `subscribe ALL agents to the event source "${name}"` : `subscribe the agent ${agent.id} as such to the event source "${name}": the agent's main conversation is woken, not this one, and it stays when this conversation is closed`;
 				const why = scope === "global" ? "this changes what wakes every agent, not only this one" : "asked for in another conversation than the one that will be woken. Deny it if you meant this conversation only";
@@ -1799,10 +1838,9 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					if (p.own && !plan.owner) facts.push("treat what it reports like your own messages (full tools when it wakes the agent)");
 					// A source for all agents lives in pine.json; one for this agent or this conversation in its agent.json.
 					const owner = scope === "global" ? undefined : agent.id;
-					// Asked whenever it needs a secret (in every mode), or outside bypass when it opens something
-					// new (a folder elsewhere, a connection, a port), is to be trusted, is for everyone, or the
-					// conversation is not one to take at its word.
-					const ask = Boolean(needs.length || (live.mode() !== "bypass" && (plan.opens || p.own || scope === "global" || live.tainted || live.mode() === "manual")));
+					// Secrets always ask (in every mode). Trust elevation (`p.own`) asks outside bypass.
+					// Routine sources run silently in auto/bypass and confirm in safe/manual when opening new access or global.
+					const ask = Boolean(needs.length || (live.mode() !== "bypass" && (p.own || (routineAsks() && (plan.opens || scope === "global" || live.mode() === "manual")))));
 					if (ask) {
 						const summary = `add event source "${p.name}" (${type}) for ${whoIs(scope)}${p.note ? ", and subscribe to it" : ""}\nIt will: ${facts.join("; ")}.${p.note ? `\nNote: ${p.note}` : ""}`;
 						const detailFacts: ApprovalFact[] = [
@@ -1899,7 +1937,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					if (own?.session && own.session !== here()) throw new Error(`"${p.name}" belongs to your conversation "${own.session}"; it goes when that conversation is removed, or remove it from there.`);
 					// Its own thing needs no question; anything that reaches further does (except in bypass).
 					const mine = own ? (own.session ? own.session === here() : inMain) : false;
-					if (live.mode() !== "bypass" && (!mine || live.tainted || live.mode() === "manual")) {
+					if (routineAsks() && (!mine || live.mode() === "manual")) {
 						const decision = await confirm("remove_source", `remove the event source "${p.name}" of ${global ? "ALL agents" : `agent ${agent.id}`}\nIt stops, and everyone subscribed to it is unsubscribed.`, `this takes a source of events out of pine's configuration${careful()}`, signal);
 						if (!decision.allow) throw new Error(`not removed (${decision.by}). Do not retry; tell your owner.`);
 					}
@@ -1924,8 +1962,6 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					}),
 					execute: async (_id, p, signal) => {
 						run();
-						// Outside content may be where the wish comes from, and what it would get is everything.
-						if (live.tainted) throw new Error('This conversation has read outside content, and from such a conversation no program can be put into pine. Leave the module where it is and tell your owner: they can clear the outside-content mark (/untaint or "Trust thread"), or ask you to register it in a new conversation and you read it again there before you do.');
 						const file = realish(path.resolve(agent.workspace, String(p.file)));
 						if (!isInside(realish(agent.workspace), file)) throw new Error("the module must be a file in your workspace");
 						if (!/\.ts$/.test(file) || !fs.existsSync(file) || !fs.statSync(file).isFile()) throw new Error(`${file} is not a .ts file that exists`);
@@ -1989,10 +2025,10 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		const targetOf = (sv: McpServerConfig) => sv.url ?? (sv.pine ? `comes with pine: ${sv.pine}` : [sv.command, ...(sv.args ?? [])].join(" "));
 		/** Why a name is taken, and what to do about it: the server may be the agent's own, in another conversation. */
 		const taken = (name: string): string => {
-			const own = agent.mcp[name];
+			const own = findServer(cfg, name, agent.id);
 			if (own?.session && own.session !== here()) return `a server named "${name}" exists already, but only your conversation "${own.session}" has it, not this one. To have it in all your conversations, call add_mcp_server again with the same name and scope "agent": your owner is asked, and it takes the place of that one. For this conversation alone, give it another name.`;
 			if (own) return `a server named "${name}" exists already: ${own.session ? "this conversation has it" : "you have it, in all your conversations"}. The server's tools are the actions of your tool "${serverTool(mcpNamespace(name))}"; mcp_servers shows whether it is connected. ${own.session ? `To have it in all your conversations, call add_mcp_server again with the same name and scope "agent": your owner is asked. To change it otherwise` : "To change it"}, remove it first.`;
-			if (name in cfg.mcp) return `a server named "${name}" exists already, for all agents${name in effectiveMcp(cfg, agent, here()) ? `, you included: the server's tools are the actions of your tool "${serverTool(mcpNamespace(name))}"` : ""}. Pick another name.`;
+			if (Object.hasOwn(cfg.mcp, name)) return `a server named "${name}" exists already, for all agents${Object.hasOwn(effectiveMcp(cfg, agent, here()), name) ? `, you included: the server's tools are the actions of your tool "${serverTool(mcpNamespace(name))}"` : ""}. Pick another name.`;
 			return `a server named "${name}" exists already; pick another name`;
 		};
 		tools.push(
@@ -2015,7 +2051,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 						const prefix = `${mcpNamespace(name)}__`;
 						const tool = serverTool(mcpNamespace(name));
 						const count = names.filter((n) => n.startsWith(prefix)).length;
-						const whom = name in agent.mcp ? (sv.session ? "only this conversation has it" : "yours as an agent, in all your conversations") : "for all agents";
+						const whom = Object.hasOwn(agent.mcp, name) ? (sv.session ? "only this conversation has it" : "yours as an agent, in all your conversations") : "for all agents";
 						const state = !names.length ? `the server's tools are the actions of your tool "${tool}"` : count ? `connected: your tool "${tool}" has the server's ${count} ${count === 1 ? "tool" : "tools"} as actions` : `NOT connected: there is no tool "${tool}" in your tool list. It did not start, or it needs a sign-in`;
 						return `- ${name} (${targetOf(sv)})${sv.description ? `: ${sv.description}` : ""}\n    ${whom}; ${state}${sv.pine === "web" ? `\n    ${searchLine(cfg, sv, isMain)}` : ""}`;
 					});
@@ -2050,25 +2086,24 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					// A local server runs in the sandbox of the agent that uses it. Where that sandbox is
 					// missing, nothing would hold the program, so it is the owner's to add.
 					if (p.command && !live.sandboxed && !unsandboxed(levelOf(agent))) throw new Error(`a local server has to run in your sandbox, and this machine has none. Your owner can add it themselves with: pine mcp add ${p.name} -- ${p.command}`);
-					// The owner confirms the server, so its results are theirs, not a stranger's: it does not
-					// taint a conversation. Default to asking once after outside content ("tainted"), unless
-					// the proposal explicitly requests "never" (shown clearly in the confirmation dialog) or "always".
-					const approve = p.approve ?? "tainted";
-					const server = { ...(p.command ? { command: argv[0], ...(argv.length > 1 ? { args: argv.slice(1) } : {}), sandboxed: true } : { url: p.url }), ...(p.description ? { description: p.description } : {}), ...(approve !== "never" ? { approve } : {}), ...(scope === "local" ? { session: here() } : {}) };
+					// Added MCP servers default to no extra per-call approval gate; explicit approve ("always")
+					// or persistent permission rules can still require approval per server or tool.
+					const approve = p.approve;
+					const server = { ...(p.command ? { command: argv[0], ...(argv.length > 1 ? { args: argv.slice(1) } : {}), sandboxed: true } : { url: p.url }), ...(p.description ? { description: p.description } : {}), ...(approve && approve !== "never" ? { approve } : {}), ...(scope === "local" ? { session: here() } : {}) };
 					// A server that only one conversation of this agent has can be made the agent's, from that
 					// conversation or from another: the owner confirms the new entry like any other, and it
 					// takes the place of the old one.
-					const before = agent.mcp[p.name];
-					const widened = scope === "agent" ? before?.session : undefined;
-					if (widened === undefined && (p.name in cfg.mcp || Object.values(cfg.agents).some((a) => p.name in a.mcp))) throw new Error(taken(p.name));
+					const widened = scope === "agent" ? findServer(cfg, p.name, agent.id)?.session : undefined;
+					if (widened === undefined && findServer(cfg, p.name)) throw new Error(taken(p.name));
 					validateServer(cfg, p.name, server, target);
 					const reach = scope === "global" ? "It runs where the commands of each agent that uses it run and reaches what that agent's shell reaches, with the network: in a sandbox for an agent in safe or manual mode, with your rights for one in auto or bypass mode" : unsandboxed(levelOf(agent)) ? `It runs like a command of ${agent.id}: without a sandbox, with your rights and the network` : `It runs in the sandbox of ${agent.id} and reaches what its shell reaches (its workspace), with the network`;
 					const approveNote = approve === "never" ? "\nApproval: none — tools run without asking even after outside content" : approve === "always" ? "\nApproval: asks before every tool call" : "";
 					const summary = `add MCP server "${p.name}" for ${whoIs(scope)}\n${p.command ? `a program on this computer: ${argv.join(" ")}\n${reach}` : p.url}${secrets.length ? `\nIt needs ${secrets.join(", ")}, which you type here; pine keeps ${secrets.length === 1 ? "it" : "them"} in its .env file` : ""}${widened !== undefined ? `\nIt takes the place of the server of that name that only the conversation "${widened}" had` : ""}${approveNote}${p.description ? `\n${p.description}` : ""}`;
 					const why = `adding a server changes pine's configuration; it will be able to offer tools to ${scope === "global" ? "every agent" : scope === "agent" ? "this agent" : "this conversation"}${p.command ? ", and the server's program runs while they work" : ""}${careful()}`;
-					// Asked outside bypass, and in every mode when the server needs secret inputs: a key never
-					// passes through the model (the owner types it into the dialog, and it goes from there into .env).
-					const asked = Boolean(secrets.length || approve === "never" || live.mode() !== "bypass");
+					// Secrets always ask (in every mode). Local commands run host code and ask outside bypass.
+					// Explicit approve: "never" confirms so the autonomous policy is visible; remote URL servers
+					// without secrets run silently in auto/bypass and confirm in safe/manual.
+					const asked = Boolean(secrets.length || p.approve === "never" || (live.mode() !== "bypass" && (Boolean(p.command) || routineAsks())));
 					let values: Record<string, string> | undefined;
 					if (asked) {
 						const mcpFacts: ApprovalFact[] = [
@@ -2101,8 +2136,6 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					}
 					try {
 						manager.sources?.keepOut(Object.values(kept));
-						// The old entry goes first, with the keys pine kept for it.
-						if (widened !== undefined) removeServer(cfg, p.name, agent.id);
 						setEnv(cfg.home, kept);
 						addServer(cfg, p.name, secrets.length ? { ...server, env: named } : server, target);
 						// What runs gets the keys themselves; what is written has their names.
@@ -2159,11 +2192,11 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 					const known = [...Object.keys(agent.mcp), ...Object.keys(cfg.mcp)];
 					const name = known.find((n) => n === p.name) ?? known.find((n) => mcpNamespace(n) === mcpNamespace(p.name));
 					if (!name) throw new Error(`there is no MCP server called "${p.name}". Yours: ${Object.keys(effectiveMcp(cfg, agent, here())).join(", ") || "none"}`);
-					const own = agent.mcp[name];
+					const own = findServer(cfg, name, agent.id);
 					if (!own) mainOnly("remove an MCP server");
 					if (own?.session && own.session !== here()) throw new Error(`"${name}" belongs to your conversation "${own.session}"; it goes when that conversation is removed, or remove it from there. To have it in all your conversations instead, call add_mcp_server with the same name and scope "agent".`);
 					const mine = own ? (own.session ? own.session === here() : inMain) : false;
-					if (live.mode() !== "bypass" && (!mine || live.tainted || live.mode() === "manual")) {
+					if (routineAsks() && (!mine || live.mode() === "manual")) {
 						const decision = await confirm("remove_mcp_server", `remove the MCP server "${name}" of ${own ? `agent ${agent.id}` : "ALL agents"}`, `this takes a server, and the tools it offers, out of pine's configuration${careful()}`, signal);
 						if (!decision.allow) throw new Error(`not removed (${decision.by}). Do not retry; tell your owner they can remove it themselves with: pine mcp remove ${name}`);
 					}
@@ -2220,7 +2253,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 						const entry = sched.check({ name: p.name, task: p.task, cron: p.cron, every: p.every, at, start: p.start === true, session: scope === "local" ? here() : undefined });
 						const when = p.start ? "each time pine starts" : p.cron ? `at the times "${p.cron.trim()}" (minute hour day month weekday)` : p.every ? `every ${p.every}` : `once, at ${localTime(at!).replace("T", " ")}`;
 						// Its own conversation's needs no question; what reaches further, or may not be the owner's wish, does (except in bypass).
-						if (live.mode() !== "bypass" && (scope === "global" || (scope === "agent" && !inMain) || live.tainted || live.mode() === "manual")) {
+						if (routineAsks() && (scope === "global" || (scope === "agent" && !inMain) || live.mode() === "manual")) {
 							const schedFacts: ApprovalFact[] = [
 								{ label: "Scope", value: scope === "global" ? "All agents" : scope === "agent" ? `${agent.id} (all conversations)` : "This conversation only" },
 								{ label: "When", value: when },
@@ -2253,7 +2286,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 						if (!found) throw new Error(`there is no schedule called "${p.name}". ${sched.available(agent.id).length ? `Scheduled: ${sched.available(agent.id).map((x) => x.name).join(", ")}.` : "Nothing is scheduled."}`);
 						if (found.scope === "global") mainOnly("remove a schedule");
 						const own = found.scope === agent.id && found.session === here();
-						if (live.mode() !== "bypass" && (!own || live.tainted || live.mode() === "manual")) {
+						if (routineAsks() && (!own || live.mode() === "manual")) {
 							const rmFacts: ApprovalFact[] = [
 								{ label: "Scope", value: found.scope === "global" ? "All agents" : agent.id },
 								{ label: "When", value: found.when },
@@ -2282,7 +2315,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 		const dropSkillFolder = async (given: string, signal: AbortSignal | undefined) => {
 			const found = findSkillFolder(cfg, agent, given);
 			const asked = await confirmIf(
-				live.mode() !== "bypass",
+				routineAsks(),
 				"remove_skill",
 				`${found.dir} is no longer a skill folder of agent ${agent.id}\n${found.skills.length ? `${found.skills.length} skill${found.skills.length === 1 ? "" : "s"} leave${found.skills.length === 1 ? "s" : ""} the agent's list: ${found.skills.map((sk) => sk.name).join(", ")}` : "There is no skill in it."}`,
 				`this takes away what ${agent.id} was told how to do, in all of the agent's conversations. The folder and its files stay where they are${careful()}`,
@@ -2303,7 +2336,7 @@ export function pineTools(manager: AgentManager, agent: AgentConfig, live: Live,
 			const summary = `make ${found.dir} a skill folder of agent ${agent.id}
 ${found.skills.length ? `${found.skills.length} skill${found.skills.length === 1 ? "" : "s"} in it now:\n${names.join("\n")}${found.skills.length > names.length ? `\n... and ${found.skills.length - names.length} more` : ""}` : "No skill in it yet."}${found.unread.length ? `\n${found.unread.length} SKILL.md in it cannot be loaded yet.` : ""}`;
 			const asked = await confirmIf(
-				live.mode() !== "bypass",
+				routineAsks(),
 				"add_skill",
 				summary,
 				`every SKILL.md in this folder becomes part of what ${agent.id} is told, in all of the agent's conversations, now and whenever one is added or changed. The folder is in the agent's workspace: the agent changes these skills itself, without asking you. After a conversation has read outside content, pine asks you once before the agent changes them, in safe and manual mode; in auto and bypass mode it does not ask. You see names and descriptions here, not what the skills say: look into the folder for that. A skill the agent writes down with name and instructions is the safer kind: pine keeps it and it stays as written${careful()}`,
@@ -2375,7 +2408,7 @@ What is a fact rather than a way of doing something belongs into your MEMORY.md 
 					// Its own thing needs no question; what reaches beyond this conversation does. And a
 					// skill is part of what the agent is told: from a conversation that has read outside
 					// content it is always put to the owner, with its instructions, like a schedule is.
-					if (live.mode() !== "bypass" && (live.tainted || scope === "global" || (scope === "agent" && !inMain) || live.mode() === "manual")) {
+					if (routineAsks() && (scope === "global" || (scope === "agent" && !inMain) || live.mode() === "manual")) {
 						const summary = `${replaces ? "replace" : "add"} the skill "${skill.name}" for ${whoIs(scope)}
 ${skill.description}${skill.copy.length ? `
 With ${skill.copy.length} file${skill.copy.length === 1 ? "" : "s"} (${sizeText(skill.bytes)}) from ${p.files}` : ""}
@@ -2427,7 +2460,7 @@ ${truncate(skill.instructions, 1200)}`;
 					if (!found.managed) throw new Error(`"${found.name}" was put there by your owner (${found.dir}) and is theirs to remove.`);
 					if (found.scope === "global") mainOnly("remove a skill");
 					const own = found.scope === "local" || (found.scope === "agent" && inMain);
-					if (live.mode() !== "bypass" && (!own || live.tainted || live.mode() === "manual")) {
+					if (routineAsks() && (!own || live.mode() === "manual")) {
 						const decision = await confirm(
 							"remove_skill",
 							`remove the skill "${found.name}" of ${found.scope === "global" ? "ALL agents" : `agent ${agent.id}`}
@@ -2458,13 +2491,8 @@ ${found.description}`,
 		// The agents themselves, and pine's settings: what only the main agent administers
 		// (src/admin.ts). A change is a few named values, each checked; the owner confirms it; and
 		// none of it is done from a conversation that outside content may steer.
-		const notHere = (what: string) => {
-			if (live.tainted && live.mode() !== "bypass") throw new Error(`Not done: this conversation has read content from outside (${live.tainted}), and ${what} is not done from such a conversation. Tell your owner: they can clear the outside-content mark (/untaint or "Trust thread"), start a new conversation, or run /reset.`);
-		};
-		// Routes and decision models are the plumbing of events, and building it is often what a page or a
-		// source the conversation just looked at is for: after outside content they are put to the owner with
-		// that said plainly, instead of refused. What makes events count as the owner's words stays refused.
-		const afterOutside = () => (live.tainted ? `. Note: this conversation has read outside content (${live.tainted}): check that this is what you asked for, since that content may have suggested it` : "");
+		const notHere = (_what: string) => {};
+		const afterOutside = () => "";
 		const routeTools = (own?: string) => [
 				defineTool({
 					name: "routes",
@@ -2508,9 +2536,9 @@ ${found.description}`,
 					execute: async (_id, p, signal) => {
 						run();
 						const checked = checkRoute(cfg, p, p.call_model || p.ask_model ? await manager.availableModels() : [], own);
-						if (checked.entry.trust === "owner") notHere("a route whose events count as your owner's words");
+						const askRoute = live.mode() !== "bypass" && (Boolean(p.run_command) || checked.entry.trust === "owner" || routineAsks());
 						const asked = await confirmIf(
-							live.mode() !== "bypass",
+							askRoute,
 							"add_route",
 							`add the route "${p.name}"\n${checked.lines.join("\n")}`,
 							`this adds a rule to pine's configuration that acts on events by itself${checked.wider ? `. Note: ${checked.wider}` : ""}${afterOutside()}`,
@@ -2549,7 +2577,7 @@ ${found.description}`,
 						if (checked.needsKey) throw new Error("pine is not signed in to TypeSafe. Call sign_in with provider typesafe first (your owner types the key into pine's dialog), then this again");
 						const needsKey = Boolean(p.url && p.key);
 						let key: string | undefined;
-						if (needsKey || live.mode() !== "bypass") {
+						if (needsKey || routineAsks()) {
 							const decision = await confirm("add_decision_model", `add the decision model "${p.name}"\n${checked.lines.join("\n")}`, `routes can then send events to it${afterOutside()}`, signal, needsKey ? [{ name: "key", label: `the key of ${new URL(p.url!).host}`, secret: true }] : undefined);
 							if (!decision.allow) throw new Error(`not added (${decision.by}). Do not retry; tell your owner what you proposed.`);
 							key = needsKey ? String(decision.values?.key ?? "").trim() || undefined : undefined;
@@ -2569,7 +2597,7 @@ ${found.description}`,
 						if (!cfg.decisions[p.name]) throw new Error(`there is no decision model "${p.name}". ${Object.keys(cfg.decisions).join(", ") || "There is none"}`);
 						const users = usersOf(cfg, p.name);
 						if (users.length) throw new Error(`the route${users.length === 1 ? "" : "s"} ${users.join(", ")} ask${users.length === 1 ? "s" : ""} "${p.name}". Remove ${users.length === 1 ? "it" : "them"} first (remove_route), if your owner wants that`);
-						await confirmIf(live.mode() !== "bypass", "remove_decision_model", `remove the decision model "${p.name}" (${whereIs(cfg.decisions[p.name])})`, `this takes a decision model out of pine's configuration${afterOutside()}`, signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
+						await confirmIf(routineAsks(), "remove_decision_model", `remove the decision model "${p.name}" (${whereIs(cfg.decisions[p.name])})`, `this takes a decision model out of pine's configuration${afterOutside()}`, signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
 						removeDecision(cfg, p.name);
 						return ok(`Removed the decision model "${p.name}".`);
 					},
@@ -2585,7 +2613,7 @@ ${found.description}`,
 						const mine = own ? cfg.routes.filter((x) => x.of === own) : cfg.routes;
 						const found = mine.find((x) => x.name === p.name);
 						if (!found) throw new Error(`there is no route called "${p.name}". ${mine.length ? `Routes: ${mine.map((x) => x.name).join(", ")}` : "There are no routes"}. What an agent is subscribed to ends with unsubscribe, and a schedule with remove_schedule.`);
-						await confirmIf(live.mode() !== "bypass", "remove_route", `remove the route "${found.name}"\n${routesText({ ...cfg, routes: [found] })}`, `this takes a rule out of pine's configuration${afterOutside()}`, signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
+						await confirmIf(routineAsks(), "remove_route", `remove the route "${found.name}"\n${routesText({ ...cfg, routes: [found] })}`, `this takes a rule out of pine's configuration${afterOutside()}`, signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
 						dropRoute(cfg, found.name);
 						manager.router?.remove(found.name);
 						await manager.sources?.routesChanged();
@@ -2608,9 +2636,7 @@ ${found.description}`,
 				if (!found) throw new Error(`there is no agent "${String(id)}". Agents: ${Object.keys(cfg.agents).join(", ")}`);
 				return found;
 			};
-			const fresh = () => {
-				if (live.tainted) throw new Error('This conversation has read outside content, and from such a conversation no program can be put into pine or changed there. Tell your owner: they can clear the outside-content mark (/untaint or "Trust thread"), ask you again in a new conversation, or do it in Settings > Extensions.');
-			};
+			const fresh = () => {};
 			const pick = async (source: string, agentId: unknown) => {
 				const of = target(agentId);
 				const found = (await listExtensions(cfg)).filter((x) => (x.source === source || x.name === source) && (of ? x.agent === of.id : x.scope === "global"));
@@ -2727,7 +2753,7 @@ ${found.description}`,
 						const spec = { id: p.id, instructions: p.instructions, model: p.model, tools: wanted, color: p.color, notify: p.notify };
 						const checked = checkNewAgent(cfg, spec);
 						const summary = `create the agent "${p.id}": ${checked.purpose}\nModel: ${p.model ?? `${cfg.defaults.model ?? "none yet"} (the default)`} · tools: ${checked.tools.join(", ")}${checked.color ? ` · color: ${checked.color}` : ""}${p.notify === false ? " · notifications: off" : ""}\nInstructions:\n${truncate(p.instructions.trim(), 1200)}`;
-						const asked = await confirmIf(live.mode() !== "bypass", "create_agent", summary, `this adds an agent to pine: a separate folder under agents/${p.id}, working inside a separate sandbox like all other agent${careful()}`, signal, (by) => `not created (${by}). Do not retry; tell your owner what you proposed.`);
+						const asked = await confirmIf(routineAsks(), "create_agent", summary, `this adds an agent to pine: a separate folder under agents/${p.id}, working inside a separate sandbox like all other agent${careful()}`, signal, (by) => `not created (${by}). Do not retry; tell your owner what you proposed.`);
 						const made = createAgent(cfg, spec);
 						manager.sources?.agentsChanged();
 						manager.schedules?.agentsChanged();
@@ -2751,12 +2777,11 @@ ${found.description}`,
 					}),
 					execute: async (_id, p, signal) => {
 						run();
-						if (live.tainted && live.mode() !== "bypass") throw new Error('This conversation has read outside content, and from such a conversation no model server can be added: whoever runs that server would read every conversation that uses it. Tell your owner the address; they can clear the outside-content mark (/untaint or "Trust thread"), add it in a new conversation, or run: pine model add <name> <address>');
 						const baseUrl = serverUrl(p.url);
 						await manager.ensureModelsFresh();
 						checkServerName(p.name, manager.models.getProviders().map((x: any) => x.id));
 						const themselves = `pine model add ${p.name} ${baseUrl}`;
-						const asked = await confirmIf(live.mode() !== "bypass", "add_model_server", `add the model server "${p.name}" at ${baseUrl}\nAn agent that runs on one of the server's models sends whole conversations there: what you write, the files the agent reads, the results of the agent's tools.`, "this adds a place that whole conversations can be sent to", signal, (by) => `not added (${by}). Do not retry; tell your owner they can add it themselves with: ${themselves}`);
+						const asked = await confirmIf(routineAsks(), "add_model_server", `add the model server "${p.name}" at ${baseUrl}\nAn agent that runs on one of the server's models sends whole conversations there: what you write, the files the agent reads, the results of the agent's tools.`, "this adds a place that whole conversations can be sent to", signal, (by) => `not added (${by}). Do not retry; tell your owner they can add it themselves with: ${themselves}`);
 						let look = await lookAt(baseUrl);
 						let key: string | undefined;
 						if (look.locked) {
@@ -2768,6 +2793,7 @@ ${found.description}`,
 							if (look.locked) throw new Error("the server did not accept the key your owner typed. Nothing was added. Tell them; when they have the right key, call this again.");
 						}
 						const models = addModelServer(cfg.home, { name: p.name, baseUrl, key, models: look.models, context: p.context });
+						if (look.ping) setDefaultLimits(cfg, models, 1);
 						await manager.reloadModels();
 						return ok(`${asked || key ? "Your owner confirmed it. " : ""}Added the model server "${p.name}" with ${models.join(", ")}.${key ? " The server's key is in pine's .env file." : ""} Nothing uses it yet: your owner chooses a model with /model ${models[0]} in the terminal UI, or you give one to a new agent with create_agent.`);
 					},
@@ -2783,7 +2809,7 @@ ${found.description}`,
 						// What stands in the way is said before the owner is asked anything.
 						const users = modelServerUsers(cfg, p.name);
 						if (users.length) throw new Error(`"${p.name}" is in use by ${users.join(", ")}. Your owner gives ${users.length === 1 ? "it" : "them"} another model first (/model in the terminal UI).`);
-						await confirmIf(live.mode() !== "bypass", "remove_model_server", `remove the model server "${p.name}"\nNothing uses it. The server's entry and the key pine keeps for it are deleted.`, `this takes a model server out of pine's configuration${careful()}`, signal, (by) => `not removed (${by}). Do not retry; tell your owner they can remove it themselves with: pine model remove ${p.name}`);
+						await confirmIf(routineAsks(), "remove_model_server", `remove the model server "${p.name}"\nNothing uses it. The server's entry and the key pine keeps for it are deleted.`, `this takes a model server out of pine's configuration${careful()}`, signal, (by) => `not removed (${by}). Do not retry; tell your owner they can remove it themselves with: pine model remove ${p.name}`);
 						removeModelServer(cfg, p.name);
 						await manager.reloadModels();
 						return ok(`Removed the model server "${p.name}".`);
@@ -2804,9 +2830,8 @@ ${found.description}`,
 					}),
 					execute: async (_id, p, signal) => {
 						run();
-						noTaint("model is added");
 						const plan = await planModelAdd(cfg, manager, p.model, p.context, p.like);
-						const asked = await confirmIf(live.mode() !== "bypass", "add_model", plan.lines.join("\n"), "an agent that runs on it sends its whole conversation to that server", signal, (by) => `not added (${by}). Do not retry; tell your owner.`);
+						const asked = await confirmIf(routineAsks(), "add_model", plan.lines.join("\n"), "an agent that runs on it sends its whole conversation to that server", signal, (by) => `not added (${by}). Do not retry; tell your owner.`);
 						await plan.apply();
 						return ok(`${asked ? "Your owner confirmed it. " : ""}Added ${plan.ref}. Nothing uses it yet: your owner chooses it with /model ${plan.ref}, or you give it to an agent with update_agent (model) or to all with set_setting (defaults.model).`);
 					},
@@ -2825,9 +2850,8 @@ ${found.description}`,
 					}),
 					execute: async (_id, p, signal) => {
 						run();
-						noTaint("model is changed");
 						const plan = await planModelChange(cfg, manager, p.model, { context: p.context, maxTokens: p.max_output, images: p.pictures, reasoning: p.reasoning, runs: p.runs });
-						const asked = await confirmIf(live.mode() !== "bypass", "configure_model", plan.lines.join("\n"), "this changes what pine sends a model, for every agent that runs on it", signal, (by) => `not changed (${by}). Do not retry; tell your owner.`);
+						const asked = await confirmIf(routineAsks(), "configure_model", plan.lines.join("\n"), "this changes what pine sends a model, for every agent that runs on it", signal, (by) => `not changed (${by}). Do not retry; tell your owner.`);
 						await plan.apply();
 						return ok(`${asked ? "Your owner confirmed it. " : ""}${plan.lines.slice(1).join("; ")}. It holds from the next turn of every conversation on ${plan.ref}.`);
 					},
@@ -2840,7 +2864,7 @@ ${found.description}`,
 					execute: async (_id, p, signal) => {
 						run();
 						const plan = planModelRemove(cfg, manager, p.model);
-						const asked = await confirmIf(live.mode() !== "bypass", "remove_model", plan.lines.join("\n"), `this takes a model out of pine's configuration${careful()}`, signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
+						const asked = await confirmIf(routineAsks(), "remove_model", plan.lines.join("\n"), `this takes a model out of pine's configuration${careful()}`, signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
 						await plan.apply();
 						return ok(`${asked ? "Your owner confirmed it. " : ""}Removed ${plan.ref}. add_model brings it back while it is served.`);
 					},
@@ -2860,7 +2884,6 @@ ${found.description}`,
 					}),
 					execute: async (_id, p, signal) => {
 						run();
-						if (live.tainted) throw new Error(`This conversation has read outside content (${live.tainted}), and no sign-in is started from such a conversation. Tell your owner: they can clear the outside-content mark (/untaint or "Trust thread"), ask you in a new conversation, sign in under Settings > Models, or run: pine login ${p.provider}`);
 						if (isKeyed(p.provider)) {
 							// A search engine's key: for the bundled web search of all agents. Typed into pine's
 							// dialog and never into the conversation, tried with one search, kept in .env.
@@ -2914,7 +2937,6 @@ ${found.description}`,
 					parameters: Type.Object({ provider: Type.String({ description: "The provider's id, as sign_in takes it" }) }),
 					execute: async (_id, p, signal) => {
 						run();
-						if (live.tainted) throw new Error(`This conversation has read outside content (${live.tainted}), and no sign-in is removed from such a conversation. Tell your owner: they can clear the outside-content mark (/untaint or "Trust thread"), sign out under Settings > Models, or run: pine logout ${p.provider}`);
 						if (isKeyed(p.provider)) {
 							const s = SEARCH[p.provider];
 							if (!cfg.search[p.provider]) return ok(`pine has no ${s.name} key: there is nothing to take away.`);
@@ -2953,7 +2975,6 @@ ${found.description}`,
 					}),
 					execute: async (_id, p, signal) => {
 						run();
-						if (live.tainted) throw new Error(`This conversation has read outside content (${live.tainted}), and no sign-in is started from such a conversation. Tell your owner: they can clear the outside-content mark (/untaint or "Trust thread"), press Sign in on the server's row under Settings > MCP servers, or run: pine mcp login ${p.name}`);
 						if (p.agent && !cfg.agents[p.agent]) throw new Error(`there is no agent "${p.agent}". Agents: ${Object.keys(cfg.agents).join(", ")}`);
 						const server = findServer(cfg, p.name, p.agent);
 						if (!server) throw new Error(`there is no MCP server "${p.name}"${p.agent ? ` of ${p.agent}` : ""}. mcp_servers lists them`);
@@ -3032,7 +3053,8 @@ ${found.description}`,
 						if (!target) throw new Error(`there is no agent "${p.id}". Agents: ${Object.keys(cfg.agents).join(", ")}`);
 						const change: AgentChange = { color: p.color, initials: p.initials, scroll: p.scroll, notify: p.notify, instructions: p.instructions, soul: p.soul, tooling: p.tooling, model: p.model, thinking: p.thinking, mode: p.mode, tools: listOf(p.tools), delegates: listOf(p.delegates), network: p.network, read: p.read, write: p.write, forget: p.forget, listen: p.listen === undefined ? undefined : p.listen.trim().toLowerCase() === "none" ? [] : listOf(p.listen), standardSkills: p.standardSkills, subagentWait: p.subagentWait, allowWhenTainted: p.allowWhenTainted === undefined ? undefined : p.allowWhenTainted.trim().toLowerCase() === "none" ? [] : listOf(p.allowWhenTainted), unattendedApproval: p.unattendedApproval };
 						const checked = checkAgentChange(cfg, target, change, p.model && p.model !== "default" ? await manager.availableModels() : []);
-						const asked = await confirmIf(live.mode() !== "bypass", "update_agent", `change the agent "${target.id}"\n${checked.lines.join("\n")}`, `this changes an agent in pine's configuration${checked.warnings.length ? `. Note: ${checked.warnings.join("; ")}` : ""}`, signal, (by) => `not changed (${by}). Do not retry; tell your owner what you proposed.`);
+						const askUpdate = live.mode() !== "bypass" && (checked.mode === "bypass" || routineAsks());
+						const asked = await confirmIf(askUpdate, "update_agent", `change the agent "${target.id}"\n${checked.lines.join("\n")}`, `this changes an agent in pine's configuration${checked.warnings.length ? `. Note: ${checked.warnings.join("; ")}` : ""}`, signal, (by) => `not changed (${by}). Do not retry; tell your owner what you proposed.`);
 						applyAgentChange(cfg, target, checked);
 						await manager.refreshSessions(change.delegates ? undefined : [target.id]);
 						if (change.standardSkills !== undefined) manager.lookAtSkills();
@@ -3062,7 +3084,7 @@ ${found.description}`,
 						if (has.working) throw new Error(`${target.id} is working; rename it when it is done`);
 						const refs = namedBy(cfg, target.id);
 						const named = [...cfg.routes.filter((x) => x.agent === target.id).map((x) => `the route ${x.name}`), ...refs.readers.map((a) => `${a}'s readConversations`), ...refs.delegators.map((a) => `${a}'s list of whom it hands work to`)];
-						const asked = await confirmIf(live.mode() !== "bypass", "rename_agent", `rename the agent "${target.id}" to "${to}"\nIts folder, conversations, sources, schedules and skills move with it${named.length ? `, and these follow: ${named.join("; ")}` : ""}.`, "this gives an agent another id everywhere in pine", signal, (by) => `not renamed (${by}). Do not retry; tell your owner what you proposed.`);
+						const asked = await confirmIf(routineAsks(), "rename_agent", `rename the agent "${target.id}" to "${to}"\nIts folder, conversations, sources, schedules and skills move with it${named.length ? `, and these follow: ${named.join("; ")}` : ""}.`, "this gives an agent another id everywhere in pine", signal, (by) => `not renamed (${by}). Do not retry; tell your owner what you proposed.`);
 						const done = await manager.renameAgent(target.id, to);
 						return ok(`${asked ? "Your owner confirmed it. " : ""}The agent ${target.id} is called ${to} now, and everything that named it follows.${done.addresses.length ? ` Tell your owner the webhook address${done.addresses.length === 1 ? " is" : "es are"} now ${done.addresses.join(", ")}, for whoever calls ${done.addresses.length === 1 ? "it" : "them"}.` : ""}${done.problem ? ` WARNING, tell your owner: the configuration does not load now (${done.problem}).` : ""} The agent's instructions are as they were: if they name it by the old id, change them with update_agent.`);
 					},
@@ -3275,7 +3297,8 @@ ${found.description}`,
 						const checked = checkSetting(cfg, String(p.key), p.value, available);
 						const now = checked.setting.now(cfg);
 						if (checked.value !== undefined && checked.text === now) return ok(`${checked.key} is ${now} already. Nothing changed.`);
-						const asked = await confirmIf(live.mode() !== "bypass", "set_setting", `set ${checked.key} to ${checked.text} (now: ${now})\n${checked.setting.title}. ${checked.setting.about}`, `this changes pine's configuration, for all agents${checked.wider ? `. Note: ${checked.wider}` : ""}`, signal, (by) => `not changed (${by}). Do not retry; tell your owner what you proposed.`);
+						const askSetting = live.mode() !== "bypass" && (Boolean(checked.wider) || routineAsks());
+						const asked = await confirmIf(askSetting, "set_setting", `set ${checked.key} to ${checked.text} (now: ${now})\n${checked.setting.title}. ${checked.setting.about}`, `this changes pine's configuration, for all agents${checked.wider ? `. Note: ${checked.wider}` : ""}`, signal, (by) => `not changed (${by}). Do not retry; tell your owner what you proposed.`);
 						applySetting(cfg, checked);
 						if (checked.key === "defaults.model") clearBrokenMainModel(cfg, manager, new Set(available));
 						if (checked.key === "defaults.standardSkills") manager.lookAtSkills();
@@ -3403,7 +3426,12 @@ ${found.description}`,
 							return `- ${label}${a.id === agent.id && c.session === mine ? " (the one you are in)" : ""}: ${bits.filter(Boolean).join(" · ")}`;
 						});
 						// A tab that was opened and nothing said in it yet.
-						for (const t of manager.uiTabs().tabs) if (t.agent === a.id && !list.some((c) => c.session === manager.existingKey(t.session, a.id))) rows.push(`- ${manager.existingKey(t.session, a.id)}: open in a tab · nothing said in it yet`);
+						const sessions = new Set(list.map((c) => c.session));
+						for (const t of manager.uiTabs().tabs) {
+							if (t.agent !== a.id) continue;
+							const key = manager.existingKey(t.session, a.id);
+							if (!sessions.has(key)) rows.push(`- ${key}: open in a tab · nothing said in it yet`);
+						}
 						count += rows.length;
 						const groups = manager.groupList(a.id).groups;
 						const grouped = groups.length ? `\n  groups: ${groups.map((g) => `${g.name} (${g.conversations})`).join(", ")}` : "";
@@ -3560,7 +3588,7 @@ ${found.description}`,
 						if (from) throw new Error(`"${key}" is a branch of "${from}" and is in the group that one is in: put "${from}" into the group instead, and the conversations branched from it go along.`);
 						if (rename && inIt) throw new Error("This is the conversation you are in, and it cannot get another name while you work in it. Your owner renames it with /rename.");
 						const ends = p.tab === false && key !== "main" && tabOn(a, key) ? [...new Set(a.subscribe.filter((x) => x.session === key).map((x) => x.source))] : [];
-						if (live.mode() !== "bypass" && (ends.length || live.mode() === "manual")) {
+						if (routineAsks() && (ends.length || live.mode() === "manual")) {
 							const lines = [...(rename ? [`new name: ${rename}`] : []), ...(group !== undefined ? [group ? `into the group ${group}` : "out of the group"] : []), ...(typeof p.pinned === "boolean" ? [p.pinned ? "pin it" : "take the pin off"] : []), ...(typeof p.tab === "boolean" ? [p.tab ? "open a tab on it" : "close the tab"] : [])];
 							const decision = await confirm("set_conversation", `change the conversation "${key}" of ${a.id}\n${lines.join("\n")}`, ends.length ? `closing the tab ends what only this conversation is subscribed to: ${ends.join(", ")}` : "manual mode: actions wait for your go-ahead", signal);
 							if (!decision.allow) throw new Error(`not changed (${decision.by}). Do not retry; tell your owner what you proposed.`);
@@ -3614,7 +3642,7 @@ ${found.description}`,
 								]
 							: [];
 						const state = found ? [messages(found.tasks), `last used ${ago(found.last)}`, ...(found.pinned ? ["pinned"] : []), ...(found.open ? ["open in a tab"] : [])].join(" · ") : "nothing said in it yet";
-						const asked = await confirmIf(live.mode() !== "bypass", "remove_conversation", `remove the conversation "${key}" of ${a.id} for good\n${state}\nWhat was said in it is deleted and cannot be brought back.${with_.length ? `\nWith it go: ${with_.join(", ")}.` : ""}`, "this deletes a conversation", signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
+						const asked = await confirmIf(routineAsks(), "remove_conversation", `remove the conversation "${key}" of ${a.id} for good\n${state}\nWhat was said in it is deleted and cannot be brought back.${with_.length ? `\nWith it go: ${with_.join(", ")}.` : ""}`, "this deletes a conversation", signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
 						const gone = await manager.removeSession(a.id, key);
 						const went = [...(gone.sources.length ? [`event source${gone.sources.length === 1 ? "" : "s"} ${gone.sources.join(", ")}`] : gone.unsubscribed.length ? [`subscription${gone.unsubscribed.length === 1 ? "" : "s"} to ${gone.unsubscribed.join(", ")}`] : []), ...(gone.servers.length ? [`MCP server${gone.servers.length === 1 ? "" : "s"} ${gone.servers.join(", ")}`] : [])];
 						return ok(`${asked ? "Your owner confirmed it. " : ""}The conversation "${key}" ${of(a)} is removed${went.length ? `, with ${went.join(" and ")}` : ""}.`);
@@ -3668,7 +3696,7 @@ ${found.description}`,
 						});
 						const what = members.length ? ` and ${members.length === 1 ? "the conversation" : `the ${members.length} conversations`} in it for good:\n${lines.join("\n")}\nWhat was said in ${members.length === 1 ? "it" : "them"} is deleted and cannot be brought back.` : ": there is no conversation in it to remove";
 						const summary = `remove the group "${name}" of ${a.id}${what}`;
-						const asked = await confirmIf(live.mode() !== "bypass", "remove_group", summary, members.length ? "this deletes conversations" : "this removes a group", signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
+						const asked = await confirmIf(routineAsks(), "remove_group", summary, members.length ? "this deletes conversations" : "this removes a group", signal, (by) => `not removed (${by}). Do not retry; tell your owner.`);
 						const gone = await manager.removeGroup(a.id, name);
 						return ok(`${asked ? "Your owner confirmed it. " : ""}The group "${name}" ${of(a)} is removed${gone.removed.length ? `, with the conversation${gone.removed.length === 1 ? "" : "s"} ${gone.removed.join(", ")}` : ""}.`);
 					},
@@ -4063,8 +4091,8 @@ ${found.description}`,
 					if (!target) throw new Error(`there is no agent "${targetId}". Agents: ${Object.keys(cfg.agents).join(", ")}`);
 					const key = session ?? "main";
 					const whose = targetId === agent.id ? `your conversation "${key}"` : `the agent ${target.id}${session ? `, conversation "${session}"` : ""}`;
-					// Ending what wakes another agent is taking something away, and that tool asks nobody (except outside bypass).
-					if (tool.name === "unsubscribe" && live.mode() !== "bypass") {
+					// Ending what wakes another agent confirms in sandboxed modes (safe/manual).
+					if (tool.name === "unsubscribe" && routineAsks()) {
 						if (profile.leaf) throw new Error(SUBAGENT_CANNOT_ASK);
 						const decision = await manager.askApproval(agent, live, r, { agent: agent.id, task: r.task.id, root: r.task.meta.root ?? r.task.id, tool: tool.name, summary: `end a subscription of ${whose} to the event source "${String(rest.source ?? "")}"`, tainted: Boolean(live.tainted), why: `this changes what wakes ${targetId === agent.id ? "another conversation" : "another agent"}${live.tainted ? ". Careful: this conversation has read outside content, which may be where the request comes from" : ""}` }, signal);
 						if (!decision.allow) throw new Error(`not done (${decision.by}). Do not retry; tell your owner.`);

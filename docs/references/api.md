@@ -17,7 +17,8 @@ HTTP API served by the pine daemon (default `http://127.0.0.1:7463`, configured 
 | `GET /chrome` | Browser extension state (`browsers`, `connected`, `store`, etc.) |
 | `POST /chrome` | `{ connect: true \| false }`: register or unregister native messaging host for Chrome/Brave/Edge |
 | `GET /agents` | Agent list: `id`, `main`, `description`, `color?`, `initials?`, `scroll`, `notify`, `workspace`, `model`, `ownModel?`, `onboarded?` (on main), `thinking`, `mode`, `delegates`, `subscriptions?`, `subscriptionsPaused?`, `modelProblem?` |
-| `GET /approvals` | Pending approvals (including `critical`, `tainted`, `holds`, `remember`, `inputs`) |
+| `GET /approvals` | Pending approvals (including `details`, `critical`, `tainted`, `holds`, `remember`, `persist`, `inputs`) |
+| `GET /permissions` | Ordered saved permission rules: `{ global, agents }` ([security.md](security.md)) |
 | `GET /work` | Active and queued work summary across agents |
 | `GET /git/status` | Git/PR/CI status for active conversation folders (`?fresh=1` bypasses cache) |
 | `GET /models` | Available models with credentials as `provider/id`, excluding hidden providers (`?all=1` returns the full catalog) |
@@ -97,7 +98,8 @@ HTTP API served by the pine daemon (default `http://127.0.0.1:7463`, configured 
 | `GET /tasks/<id>` | Fetch one task record |
 | `GET /tasks/<id>/transcript` | Task steps with truncated tool results (`?full=1` up to 200,000 chars) |
 | `POST /agents/<id>/terminal` | `{ session, command, state: "running" \| "ended", code?, seconds?, output? }`: report desktop Run (▶) output (`202 { task }`, command ≤ 4000 chars, output tail ≤ 16,000 chars) |
-| `POST /approvals/<id>` | `{ allow, always?, values? }`: answer approval (`values` supplies required secret/input fields; `question` tool calls are answered by your next message in the conversation or via `POST /questions/<id>/answer`) |
+| `POST /approvals/<id>` | `{ allow, always?, persist?, values? }`: answer approval (`persist: true` saves the offered `allow` rule to `agent.json`; `values` supplies required secret/input fields; `question` tool calls are answered by your next message in the conversation or via `POST /questions/<id>/answer`) |
+| `POST /permissions` | `{ scope?, add: { action, target, effect } }` or `{ scope?, remove: <index> }`: adds an ordered permission rule (`allow`, `ask`, or `deny`) or removes one by 0-based index (`scope` is `"global"` or an agent id, default `"global"`); returns updated `{ global, agents }` |
 
 ## Questions
 
@@ -249,10 +251,10 @@ Owner-only administration routes (`src/owner.ts`) reuse the same validators as m
 | `GET /git/github`, `POST /git/github/key`, `POST /git/github/key/remove` | GitHub PAT state for PR/CI status; save `{ key \| token }` or remove |
 | `GET /sources/types`, `POST /sources/propose` | Registered source types (schemas) and dry-run proposal `{ name, type, options, agent?, ask? }` |
 | `POST /sources`, `POST /sources/remove` | Add source `{ name, type, description, options, agent?, own?, values?, ask? }` (`values` written to `.env`) or remove `{ name, agent? }` |
-| `GET /models/servers`, `POST /models/servers`, `POST /models/servers/remove` | Local/custom model servers (`{ name, url, key?, context?, reasoning? }`, `409 { locked: true }` if key needed; `409 { users }` on remove while used) |
+| `GET /models/servers`, `POST /models/servers`, `POST /models/servers/refresh`, `POST /models/servers/remove` | Local/custom model servers (`{ name, url, key?, context?, reasoning? }`, `409 { locked: true }` if key needed; refresh `{ name }` re-reads live models or installed Ping models on disk and updates `models.json`; `409 { users }` on remove while used) |
 | `POST /models/servers/limit` | `{ name, model, limit }`: per-model concurrency limit (`1`–`64` or `null`) |
 | `POST /models/model`, `/models/model/set`, `/models/model/remove` | Add `{ model, context?, like? }`, configure `{ model, context?, maxTokens?, images?, reasoning?, runs? }`, or remove `{ model }` |
-| `GET /models/local` | Probe local servers (llama.cpp 8080, Ollama 11434, LM Studio 1234, Pinecone 8080/8090) |
+| `GET /models/local` | Probe local servers (Ping `7464` or installed models under `PING_HOME` / `%LOCALAPPDATA%\ping` / `~/.ping`, llama.cpp `8080`, Ollama `11434`, LM Studio `1234`, Pinecone `8080`/`8090`) |
 | `GET /models/providers` | Providers with `signedIn`, `via` (`oauth\|api_key`), `models` count, `oauth`, and `hidden` booleans |
 | `POST /models/providers/hidden` | Hide or unhide one provider `{ provider, hidden }` in `providers.hidden` |
 | `POST /models/login`, `GET /models/login/<id>`, `POST /models/login/<id>`, `POST /models/logout` | Interactive provider sign-in (`{ provider, type?: "api_key" \| "oauth" }` → `{ id }`; poll state; post `{ answer }` or `{ cancel: true }`; up to 4 concurrent sign-ins) and logout `{ provider }` |

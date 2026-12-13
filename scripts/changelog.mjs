@@ -16,6 +16,8 @@ const TESTFLIGHT_RE = /^https:\/\/testflight\.apple\.com\/join\/[A-Za-z0-9]+$/;
 const PR_REEL_OPEN = /<!--\s*pr-reel\s*-->/i;
 const PR_REEL_CLOSE = /<!--\s*\/pr-reel\s*-->/i;
 
+export const REELS_GALLERY_URL = "https://gist.github.com/abernier/eb6861675c84d555e8e55c18b2bd77dc";
+
 function escapeAttr(value) {
 	return String(value)
 		.replace(/&/g, "&amp;")
@@ -114,13 +116,7 @@ export function extractMedia(body, pr) {
 			armed = false;
 			continue;
 		}
-		if (!hasOpen && hasClose) {
-			inBlock = false;
-			armed = false;
-			continue;
-		}
 		const active = hasOpen || inBlock || armed;
-		const before = items.length;
 
 		if (active) {
 			// Markdown linked thumbnail: [![alt](thumb "title")](video "title")
@@ -142,10 +138,19 @@ export function extractMedia(body, pr) {
 		if (hasClose) {
 			inBlock = false;
 			armed = false;
-		} else if (hasOpen) {
-			const hasClosingAhead = lines.slice(i + 1).some((l) => PR_REEL_CLOSE.test(l));
-			if (hasClosingAhead) inBlock = true;
-			else armed = items.length === before;
+		} else if (hasOpen && !inBlock) {
+			// An inline marker applies only to this line. A standalone marker opens a block
+			// only if its closing marker comes before the next opening marker.
+			armed = !line.replace(PR_REEL_OPEN, "").trim();
+			if (armed) {
+				for (let j = i + 1; j < lines.length; j++) {
+					if (PR_REEL_OPEN.test(lines[j])) break;
+					if (PR_REEL_CLOSE.test(lines[j])) {
+						inBlock = true;
+						break;
+					}
+				}
+			}
 		} else if (line.trim()) {
 			armed = false;
 		}
@@ -222,10 +227,10 @@ export function formatReel(reel, version) {
 /**
  * Builds the `--notes` prefix passed to `gh release create ... --generate-notes` in release.mjs.
  * Returns an empty string when there is no TestFlight link, no reel, and no PR media.
- * @param {{ version?: string; testflightLink?: string; reel?: ReelSpec; prs?: PrEntry[] }} [opts]
+ * @param {{ version?: string; testflightLink?: string; reel?: ReelSpec; prs?: PrEntry[]; galleryUrl?: string }} [opts]
  * @returns {string}
  */
-export function formatReleaseNotesPrefix({ version, testflightLink, reel, prs = [] } = {}) {
+export function formatReleaseNotesPrefix({ version, testflightLink, reel, prs = [], galleryUrl = REELS_GALLERY_URL } = {}) {
 	const blocks = [];
 	const link = testflightLink?.trim();
 	if (link && TESTFLIGHT_RE.test(link)) {
@@ -234,7 +239,10 @@ export function formatReleaseNotesPrefix({ version, testflightLink, reel, prs = 
 	const reelMd = formatReel(reel, version);
 	if (reelMd) blocks.push(reelMd);
 	const gallery = formatGallery(prs);
-	if (gallery) blocks.push(`### Visual highlights\n\n${gallery}`);
+	if (gallery) {
+		const moreLink = galleryUrl && /^https:\/\//i.test(galleryUrl) ? `\n\nBrowse [all PR reels](${galleryUrl}).` : "";
+		blocks.push(`### Visual highlights\n\n${gallery}${moreLink}`);
+	}
 	return blocks.length > 0 ? `${blocks.join("\n\n")}\n` : "";
 }
 
@@ -337,6 +345,7 @@ export function fetchPrsMedia(repo, prNumbers, { cwd = process.cwd(), maxPrs = 6
 				cwd,
 				encoding: "utf8",
 				stdio: ["ignore", "pipe", "pipe"],
+				timeout: 30_000,
 			}));
 	const maxTries = Math.max(1, attempts);
 	const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -355,7 +364,8 @@ export function fetchPrsMedia(repo, prNumbers, { cwd = process.cwd(), maxPrs = 6
 				};
 				out.push({ ...pr, media: extractMedia(data.body ?? "", pr) });
 				break;
-			} catch {
+			} catch (e) {
+				if (!fetchOne && e.code === "ENOENT") return out;
 				// Retry transient network resets with a brief backoff; skip unreachable/non-PR numbers without failing the release.
 				if (!fetchOne && i + 1 < maxTries) sleep(400 * (i + 1));
 			}
@@ -417,13 +427,8 @@ function runCli() {
 		return;
 	}
 
-	const git = (gitArgs) => {
-		try {
-			return execFileSync("git", gitArgs, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-		} catch {
-			return "";
-		}
-	};
+	// Never replace a changelog section with an empty one because a ref was misspelled.
+	const git = (args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 
 	const to = flag("to", "HEAD");
 	let since = flag("since");
@@ -435,7 +440,7 @@ function runCli() {
 	}
 
 	const range = since ? `${since}..${to}` : to;
-	const subjects = git(["log", "--first-parent", "--format=%s", range]);
+	const subjects = git(["log", "--first-parent", "--format=%s", range, "--"]);
 	const commits = subjects.split("\n").filter(Boolean);
 	const prNumbers = prNumbersOf(subjects);
 	const repo = flag("repo") || repoSlugOf(root) || "pmndre/pine";

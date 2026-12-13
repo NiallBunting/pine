@@ -8,9 +8,10 @@
 import type { ToolCallsMode } from "./work-runs.ts";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { toast } from "@/components/ui/toast";
-import { type AgentDetail, type AgentInfo, api, bytesOf, type BackgroundJob, type BrowserState, type CompactionMeta, type Notice, type Approval, type AskedQuestion, type Conversation, type CostUse, type GitBrief, type GitPrBrief, type GitStackBrief, type GoalInfo, type RepoBranches, type SwarmInfo, type GroupList, media, type WorktreeInfo, type WorktreeMade, type WorktreeNudge, type BoardBrief, type PineEvent, type Program, type QueuedTask, type Quota, type Skill, type Stats, type Task, type Todo, type TranscriptEntry } from "./api.ts";
+import { type AgentDetail, type AgentInfo, api, bytesOf, type BackgroundJob, type BrowserState, type CompactionMeta, type KeptQuestion, type Notice, type Approval, type AskedQuestion, type Conversation, type CostUse, type GitBrief, type GitPrBrief, type GitStackBrief, type GoalInfo, type RepoBranches, type SwarmInfo, type GroupList, media, type WorktreeInfo, type WorktreeMade, type WorktreeNudge, type BoardBrief, type PineEvent, type Program, type QueuedTask, type Quota, type Skill, type Stats, type Task, type Todo, type TranscriptEntry } from "./api.ts";
+import { approvalKind, type AttentionFilter, type AttentionItem, type AttentionProvenance, folderLabelOf, isYesNoApproval, matchesAttentionFilter } from "./attention.ts";
 import { bridge, orderShareAgents, type AppState, type ChromeLayout, type IncomingShare, type NotifyOptions, type Prefs, type ServiceState, type ShareTarget, type SidebarLayout, type Update, type WindowAppearance, type WindowAppearanceSupport, type WindowDraft, type WindowLayout, type WindowTabRef, type WindowWidths } from "./bridge.ts";
-import { formatApprovalNotification, formatDoneNotification, formatQuestionNotification } from "../electron/notifications.ts";
+import { cleanText, formatApprovalNotification, formatDoneNotification, formatQuestionNotification } from "../electron/notifications.ts";
 import { cleanAppearance, isTranslucentMaterial } from "../electron/window-appearance.ts";
 import { cleanEnvSidebar, isChangesRange, isCodeView, isNonChatTab, sidebarOf, type ActiveTabRef, type ChangesRangeName, type CodeViewName, type DockItem, type EnvSidebar, type NonChatTab } from "../electron/window-layout.ts";
 import { addPrinted, baseName, childKind, describeEphemeral, errText, eventBody, eventLabel, isConversationTurn, isGoalRound, learnHome, localAddress, MODES, oneLine, parseCompactionTokens, plural, short, shortcut, type Speed, speedOf, speedText, taskSummary, threadFrom, tilde, took, undoLines } from "./text.ts";
@@ -348,6 +349,11 @@ export const mediaKind = MEDIA_KIND;
  */
 export const isPick = (req: Approval): boolean => Boolean(req.choices?.length);
 
+/** One waiting item docked in a tab's inline composer rail: an approval, a secret/token request, a sign-in choice, or open questions. */
+export type ComposerDockItem =
+	| { id: string; kind: "approval" | "token" | "choice"; item: Of<"approval"> }
+	| { id: "questions"; kind: "questions"; item: Of<"questions"> };
+
 /**
  * A request that a yes or a no answers, with nothing to type, pick or open first. Several of these
  * that wait in one tab are asked in one dialog, as a list; any other has a dialog of its own.
@@ -393,6 +399,34 @@ export interface DraftOptions {
 	reuse?: boolean;
 }
 
+function firstQueued(queue: Map<number, QueuedTask> | undefined): QueuedTask | undefined {
+	if (!queue?.size) return undefined;
+	let best: QueuedTask | undefined;
+	for (const q of queue.values()) {
+		if (!best || q.position < best.position || (q.position === best.position && q.since < best.since)) best = q;
+	}
+	return best;
+}
+
+/** The same queue position is shown on a task, its conversation and the side bar. */
+function queuedTask(p: Partial<QueuedTask>, ts: number): QueuedTask {
+	return {
+		task: Number(p.task),
+		agent: String(p.agent ?? ""),
+		session: String(p.session ?? ""),
+		kind: String(p.kind ?? "prompt"),
+		position: Number(p.position) || 1,
+		waiting: Number(p.waiting) || 1,
+		active: Number(p.active) || 0,
+		max: Number(p.max) || 1,
+		...(typeof p.model === "string" ? { model: p.model } : {}),
+		since: typeof p.since === "number" ? p.since : ts || Date.now(),
+		...(typeof p.parent === "number" ? { parent: p.parent } : {}),
+		...(typeof p.label === "string" ? { label: p.label } : {}),
+		...(p.origin?.agent && p.origin?.session ? { origin: { agent: p.origin.agent, session: p.origin.session } } : {}),
+	};
+}
+
 /** One tab: a conversation, the work of one task, or the event log. */
 export class Tab extends Model {
 	id = uid();
@@ -427,6 +461,12 @@ export class Tab extends Model {
 	steps?: Of<"steps">;
 	/** The turn whose questions' card the owner folded away (the chevron in the card's corner, `FoldButton`). The page's alone, not kept. */
 	folded?: number;
+	/** Which item is expanded in this tab's inline composer rail (`approval.id`, `"questions"`, or `""` when explicitly closed in multi-row mode). */
+	dockOpen?: string;
+	/** Whether this tab's inline composer rail is folded into its single-line summary bar. */
+	dockFolded = false;
+	/** Whether a rail with 4+ waiting items shows all rows instead of capping to 3. */
+	dockShowAll = false;
 	/** In-progress answers and active step for the turn's open `QuestionsCard` (shared with the composer chip tray). */
 	questionDraft?: QuestionDraft;
 
@@ -560,11 +600,7 @@ export class Tab extends Model {
 
 	/** The task of this tab closest to the front of its waiting line, if any. */
 	get firstQueued(): QueuedTask | undefined {
-		let best: QueuedTask | undefined;
-		for (const q of this.queued.values()) {
-			if (!best || q.position < best.position || (q.position === best.position && q.since < best.since)) best = q;
-		}
-		return best;
+		return firstQueued(this.queued);
 	}
 
 	get drafted(): boolean {
@@ -614,7 +650,10 @@ export class Tab extends Model {
 	}
 
 	dropStash(id: number): void {
-		this.stashes = this.stashes.filter((s) => s.id !== id);
+		const at = this.stashes.findIndex((s) => s.id === id);
+		if (at < 0) return;
+		const [removed] = this.stashes.splice(at, 1);
+		for (const file of removed.attachments) if (file.preview) URL.revokeObjectURL(file.preview);
 		this.touchDraft();
 	}
 
@@ -812,7 +851,7 @@ export class Store extends Model {
 	/** True while reading shared file bytes from the native cache into the destination composer. */
 	applyingShare = false;
 	private lastShareTargets = "";
-	private shareCache?: { id: string; bytes: Map<string, string> };
+	private shareFiles = new Map<string, Promise<string | undefined>>();
 	/**
 	 * The pairing the Add a device dialog shows (Browser access, `DevicePairing.tsx`): opened from
 	 * Settings, the menu or the Dock, or by the main process for `pine://pair`. None: the dialog is closed.
@@ -966,8 +1005,17 @@ export class Store extends Model {
 	picker?: Picker;
 	/** The form that publishes an event as the owner, while it is open. */
 	publishing = false;
-	/** The approval whose dialog is open. (A sign-in's choice has none: its card is above the composer.) */
-	asking?: string;
+	/** Whether the Attention drawer (multi-agent approvals, tokens, and questionnaires) is open. */
+	attentionOpen = false;
+	/** Key (`a:<id>` or `q:<agent>:<session>:<task>`) to expand and scroll into view inside the Attention drawer. */
+	attentionFocus?: string;
+	attentionFilter: AttentionFilter = "all";
+	/** Every open approval across all agents and conversations, even ones without an open tab. */
+	allApprovals = new Map<string, { req: Approval; at: number }>();
+	/** Every open agent questionnaire across all agents and conversations (`GET /questions?status=open`). */
+	allQuestions = new Map<number, KeptQuestion>();
+	/** Active stock toasts for background-session attention items (`a:<id>` or `q:<agent>:<session>:<task>`). */
+	private attentionToasts = new Map<string, { toastId: string; agent: string; session?: string }>();
 	/** The sign-in choices the owner folded away: their card is not shown until they are opened again. */
 	later = new Set<string>();
 	/** What the app's icon last said, so that it is told only when that changes. */
@@ -978,14 +1026,13 @@ export class Store extends Model {
 	private drafts = new Map<string, Map<string, KeptDraft>>();
 	private ephemeralMeta = new Map<string, { origin?: string; last: number; tasks: number }>();
 	private ephemeralOriginPending = new Set<string>();
-	/** Cached full conversation previews for sidebar HoverCard and inline ConversationChip. */
+	/** Closed conversations cache history; open ones share a snapshot until the tab or its stream changes. */
 	private conversationPreviews = new Map<string, ConversationPreviewData>();
-	private conversationPreviewPending = new Set<string>();
+	private tabPreviews = new WeakMap<Tab, { v: number; stream: number; data: ConversationPreviewData }>();
 	/** Per-environment sidebar configurations (`host ?? ""` -> `EnvSidebar`), kept across environment switches. */
 	private envSidebars = new Map<string, EnvSidebar>();
 	/** The environment key (`host ?? ""`) currently loaded into this store, once initialized. */
 	private activeEnv?: string;
-	asked = new Set<string>();
 	initLines: string[] = [];
 	initRunning = false;
 	/** pine init ended badly and the app asked for its pine all the same: the answer to that asking starts no second pine init. */
@@ -1192,6 +1239,7 @@ export class Store extends Model {
 			this.connected = up;
 			if (back && this.agents.length) void this.dropAnswered(resumed && this.opened);
 			if (resumed && this.opened) {
+				this.clearPreviews();
 				void this.refreshConversations();
 				void this.refreshTaints();
 				for (const tab of this.tabs) {
@@ -1385,6 +1433,7 @@ export class Store extends Model {
 		else this.flash(`Removed the agent ${id}.${gone.kept ? ` The agent's folder is kept at ${tilde(gone.kept)}.` : ""}`, "good");
 		this.agents = await this.askAgents().catch(() => this.agents);
 		this.tabs = this.tabs.filter((t) => t.agent !== id || t.kind === "events");
+		if (this.chatLast?.agent === id) this.chatLast = undefined;
 		this.recentTabs = this.recentTabs.filter((t) => this.tabs.includes(t));
 		if (this.active?.agent === id) this.active = this.tabs[0];
 		if (this.settingsAgent === id) this.settingsAgent = undefined;
@@ -1399,7 +1448,7 @@ export class Store extends Model {
 		this.keepSidebar(false);
 		this.saveTabs();
 		if (!this.tabs.length && this.agents[0]) await this.openTab((this.agents.find((a) => a.main) ?? this.agents[0]).id, "main", false);
-		this.conversations.delete(id);
+		this.forgetAgentLists(id);
 		this.touch();
 		return true;
 	}
@@ -1416,7 +1465,7 @@ export class Store extends Model {
 		if (!done) return false;
 		const moved = (key: string) => (key === from ? to : key.startsWith(`${from}:`) ? `${to}${key.slice(from.length)}` : /^section:[a-z]+:agent:/.test(key) && key.endsWith(`:agent:${from}`) ? `${key.slice(0, -from.length)}${to}` : key);
 		for (const t of this.tabs) if (t.kind === "chat" && t.agent === from) ((t.agent = to), t.touch());
-		for (const map of [this.conversations, this.groups, this.placed, this.taints, this.sessionModes, this.busy, this.ended, this.titles, this.codeFiles, this.pendingCodeViews, this.envDrafts()] as Array<Map<string, unknown>>) {
+		for (const map of [this.conversations, this.groups, this.placed, this.taints, this.sessionModes, this.busy, this.busySince, this.ended, this.titles, this.codeFiles, this.pendingCodeViews, this.envDrafts()] as Array<Map<string, unknown>>) {
 			for (const [key, value] of [...map]) {
 				if (moved(key) === key) continue;
 				map.delete(key);
@@ -1455,6 +1504,7 @@ export class Store extends Model {
 		// Renamed here first, so that the side bar finds the agent it shows under its new name before the daemon's list comes.
 		this.agents = this.agents.map((a) => (a.id === from ? { ...a, id: to } : a));
 		this.scope = this.scope.map((x) => (x === from ? to : x));
+		this.forgetAgentLists(from);
 		this.renameAgentViews(from, to);
 		this.keepSidebar(false);
 		this.saveTabs();
@@ -1748,15 +1798,15 @@ export class Store extends Model {
 	 */
 	receiveShare(share: IncomingShare): void {
 		const prev = this.pendingShare;
-		if (prev && prev.id !== share.id) {
-			this.shareCache = undefined;
-			void bridge.clearShare?.(prev.id).catch(() => {});
-		}
+		if (prev?.id === share.id) return;
 		if (!share.text?.trim() && !share.files?.length) {
 			if (share.skipped?.length) this.flash(share.skipped[0], "bad", 6000);
 			void bridge.clearShare?.(share.id).catch(() => {});
 			return;
 		}
+		if (prev) void bridge.clearShare?.(prev.id).catch(() => {});
+		this.shareFiles.clear();
+		this.applyingShare = false;
 		this.pendingShare = share;
 		this.touch();
 		this.tryDirectShare();
@@ -1764,18 +1814,14 @@ export class Store extends Model {
 
 	/** Read one staged file for the active pending share, caching bytes so preview + apply only cross the native bridge once. */
 	async readSharedFile(shareId: string, fileId: string): Promise<string | undefined> {
-		if (this.shareCache?.id === shareId) {
-			const hit = this.shareCache.bytes.get(fileId);
-			if (hit) return hit;
-		}
-		if (typeof bridge.readSharedFile !== "function") return undefined;
-		const got = await bridge.readSharedFile(shareId, fileId).catch(() => undefined);
-		if (!got?.data) return undefined;
-		if (this.pendingShare?.id === shareId) {
-			if (this.shareCache?.id !== shareId) this.shareCache = { id: shareId, bytes: new Map() };
-			this.shareCache.bytes.set(fileId, got.data);
-		}
-		return got.data;
+		if (this.pendingShare?.id !== shareId || typeof bridge.readSharedFile !== "function") return undefined;
+		const hit = this.shareFiles.get(fileId);
+		if (hit) return hit;
+		const read = bridge.readSharedFile(shareId, fileId).then((got) => got?.data, () => undefined);
+		this.shareFiles.set(fileId, read);
+		const data = await read;
+		if (!data && this.shareFiles.get(fileId) === read) this.shareFiles.delete(fileId);
+		return data;
 	}
 
 	/** If a pending share already names a known Direct Share target and the workspace is ready, apply it without prompting. */
@@ -1791,6 +1837,7 @@ export class Store extends Model {
 	async applyShare(dest: { agent: string; session?: string }): Promise<void> {
 		const share = this.pendingShare;
 		if (!share || this.applyingShare) return;
+		const epoch = this.loadEpoch;
 		this.applyingShare = true;
 		this.touch();
 		let tab: Tab | undefined;
@@ -1803,27 +1850,33 @@ export class Store extends Model {
 			} else {
 				tab = await this.openDraft({ agent: dest.agent, reuse: true });
 			}
-			if (!tab) return;
-			const text = share.text?.trim();
-			if (text) {
-				tab.draft = tab.draft.trim() ? `${tab.draft.replace(/\s+$/, "")}\n\n${text}` : text;
-			}
+			if (!tab || this.pendingShare !== share || this.loadEpoch !== epoch || !this.tabs.includes(tab)) return;
+			// Read first. Cancelling or replacing a share must not leave half a message in the draft.
+			const staged: Array<{ item: Attachment; mime: string }> = [];
 			for (const f of share.files ?? []) {
-				if (tab.attachments.length >= 10) {
+				if (tab.attachments.length + staged.length >= 10) {
 					overflow = true;
 					break;
 				}
 				if (f.size > 20 * 1024 * 1024) continue;
-				if (tab.attachments.some((a) => a.name === f.name && a.size === f.size)) continue;
+				const duplicate = (a: Attachment) => a.name === f.name && a.size === f.size;
+				if (tab.attachments.some(duplicate) || staged.some(({ item }) => duplicate(item))) continue;
 				const data = await this.readSharedFile(share.id, f.id);
-				if (!data) {
-					readErrors++;
-					continue;
+				if (this.pendingShare !== share || this.loadEpoch !== epoch || !this.tabs.includes(tab)) return;
+				if (!data) readErrors++;
+				else staged.push({ item: { name: f.name, size: f.size, data }, mime: f.mime });
+			}
+			const text = share.text?.trim();
+			if (text) tab.draft = tab.draft.trim() ? `${tab.draft.trimEnd()}\n\n${text}` : text;
+			for (const { item, mime } of staged) {
+				if (tab.attachments.some((a) => a.name === item.name && a.size === item.size)) continue;
+				if (tab.attachments.length >= 10) {
+					overflow = true;
+					break;
 				}
-				const item: Attachment = { name: f.name, size: f.size, data };
-				if (/^image\/(png|jpeg|gif|webp)$/.test(f.mime) && typeof URL !== "undefined" && typeof Blob !== "undefined") {
+				if (/^image\/(png|jpeg|gif|webp)$/.test(mime) && typeof URL !== "undefined" && typeof Blob !== "undefined") {
 					try {
-						item.preview = URL.createObjectURL(new Blob([bytesOf(data)], { type: f.mime }));
+						item.preview = URL.createObjectURL(new Blob([bytesOf(item.data)], { type: mime }));
 					} catch {
 						// Preview is optional; the base64 attachment still sends cleanly.
 					}
@@ -1831,15 +1884,15 @@ export class Store extends Model {
 				tab.attachments.push(item);
 			}
 			tab.touchDraft();
-			this.pendingShare = undefined;
-			this.shareCache = undefined;
-			void bridge.clearShare?.(share.id).catch(() => {});
+			this.dropShare();
 			if (overflow) this.flash("At most 10 files per message — extra shared files were skipped.", "warn", 6000);
 			else if (readErrors) this.flash("Some shared files could not be read.", "bad", 6000);
 			else if (share.skipped?.length) this.flash(share.skipped[0], "warn", 6000);
 		} finally {
-			this.applyingShare = false;
-			this.touch();
+			if (this.pendingShare === share) {
+				this.applyingShare = false;
+				this.touch();
+			}
 		}
 	}
 
@@ -1847,7 +1900,7 @@ export class Store extends Model {
 	dropShare(): void {
 		const share = this.pendingShare;
 		this.pendingShare = undefined;
-		this.shareCache = undefined;
+		this.shareFiles.clear();
 		this.applyingShare = false;
 		this.touch();
 		if (share) void bridge.clearShare?.(share.id).catch(() => {});
@@ -1964,6 +2017,34 @@ export class Store extends Model {
 	/** Monotonic epoch incremented on environment reset/load so stale async loads cannot overwrite a newer environment. */
 	private loadEpoch = 0;
 
+	/** A window-wide read may be overtaken by a later poll, a reload or a machine switch. */
+	private refreshes = new Map<string, symbol>();
+	private beginRefresh(name: string): () => boolean {
+		const request = Symbol();
+		this.refreshes.set(name, request);
+		return () => this.refreshes.get(name) === request;
+	}
+
+	private resetReads(): void {
+		this.loadEpoch++;
+		this.refreshes.clear();
+		this.convInFlight.clear();
+		this.convAgain.clear();
+		this.briefDetails.clear();
+		this.ephemeralOriginPending.clear();
+		this.clearPreviews();
+		this.gitAsked++;
+		this.gitPending = undefined;
+		this.gitLastAt = 0;
+		clearTimeout(this.gitDebounce);
+		this.gitDebounce = undefined;
+		clearTimeout(this.saidLater);
+		this.saidLater = undefined;
+		this.saidAt = 0;
+		clearTimeout(this.diskTimer);
+		this.diskTimer = undefined;
+	}
+
 	/** What the page knew of the pine it used, let go of when it uses another (keeping its drafts and sidebar config aside for when the owner returns). */
 	private forgetPine(nextEnv: string): void {
 		const prevEnv = this.activeEnv ?? this.envKey();
@@ -1974,7 +2055,23 @@ export class Store extends Model {
 			if (typeof bridge.windowLayout !== "function") this.persistEnvSidebars();
 		}
 		this.activeEnv = nextEnv;
-		this.loadEpoch++;
+		this.resetReads();
+		this.restoring = false;
+		this.sideMemo = undefined;
+		this.worktreeCache = undefined;
+		this.selectedFrom = undefined;
+		this.propGen.clear();
+		this.ownFolderEvents.clear();
+		this.ownRemoves.clear();
+		this.skills = [];
+		this.skillsLoaded = false;
+		if (this.unread.id) toast.close(this.unread.id);
+		this.unread = {};
+		this.endNoModelNotice();
+		this.later.clear();
+		this.views = [];
+		this.view = this.viewChosen = null;
+		this.themes = [];
 		this.loadingHost = undefined;
 		this.opened = false;
 		this.waitingSection = undefined;
@@ -2014,16 +2111,14 @@ export class Store extends Model {
 		this.said = [];
 		this.titles = new Map();
 		this.ephemeralMeta.clear();
-		this.ephemeralOriginPending.clear();
-		this.conversationPreviews.clear();
-		this.conversationPreviewPending.clear();
-		PREVIEWS.touch();
 		this.titled = false;
 		this.themesRead = false;
 		this.browserChecked = false;
-		this.saidAt = 0;
-		this.asking = undefined;
-		this.asked = new Set();
+		this.attentionOpen = false;
+		this.attentionFocus = undefined;
+		this.allApprovals.clear();
+		this.allQuestions.clear();
+		this.clearAttentionToasts();
 		this.pendingFind = undefined;
 		this.settingsAgent = undefined;
 		this.codeFiles.clear();
@@ -2172,7 +2267,8 @@ export class Store extends Model {
 		const envKey = this.service.host ?? "";
 		if (this.loadingHost === envKey) return;
 		this.loadingHost = envKey;
-		const epoch = ++this.loadEpoch;
+		this.resetReads();
+		const epoch = this.loadEpoch;
 		try {
 			await this.loadInner(epoch);
 		} finally {
@@ -2370,7 +2466,9 @@ export class Store extends Model {
 	 * it too, so that the window opens in it next time (and its frame and background follow it).
 	 */
 	async refreshThemes(): Promise<void> {
+		const current = this.beginRefresh("themes");
 		const got = await api.themes().catch(() => undefined);
+		if (!current()) return;
 		if (!got) return void ((this.themesRead = true), this.touch());
 		this.themesRead = true;
 		this.themes = got.themes;
@@ -2380,13 +2478,16 @@ export class Store extends Model {
 		const serialized = look ? JSON.stringify(look) : undefined;
 		if (look && serialized !== this.sentLook) {
 			this.sentLook = serialized;
-			this.prefs = await bridge.prefs({ look }).catch(() => this.prefs);
+			const prefs = await bridge.prefs({ look }).catch(() => undefined);
+			if (prefs && current()) this.prefs = prefs;
 		}
 		this.touch();
 	}
 
 	async refreshToolCalls(): Promise<void> {
+		const current = this.beginRefresh("toolCalls");
 		const list = await api.settings().catch(() => []);
+		if (!current()) return;
 		const now = list.find((s) => s.key === "ui.toolCalls")?.now;
 		const mode = now === "compact" || now === "extended" ? now : "standard";
 		const replyNow = list.find((s) => s.key === "defaults.replySuggestions")?.now;
@@ -2440,8 +2541,9 @@ export class Store extends Model {
 	/** Asks pine which views there are and which one is in force. */
 	async refreshViews(): Promise<void> {
 		if (!this.viewsHere) return;
+		const current = this.beginRefresh("views");
 		const got = await api.views().catch(() => undefined);
-		if (!got) return;
+		if (!got || !current()) return;
 		this.views = got.views;
 		this.view = got.view;
 		this.viewChosen = got.chosen;
@@ -2462,8 +2564,17 @@ export class Store extends Model {
 
 	/** The agents, the main one first: it is the one that administers the others. */
 	async askAgents(): Promise<AgentInfo[]> {
+		const epoch = this.loadEpoch;
 		const list = await api.agents();
-		return [...list].sort((a, b) => Number(b.main) - Number(a.main));
+		return epoch === this.loadEpoch ? [...list].sort((a, b) => Number(b.main) - Number(a.main)) : this.agents;
+	}
+
+	private forgetAgentLists(id: string): void {
+		this.conversations.delete(id);
+		this.groups.delete(id);
+		this.convAgain.delete(id);
+		this.briefDetails.delete(id);
+		this.clearPreviews(id);
 	}
 
 	/**
@@ -2474,13 +2585,13 @@ export class Store extends Model {
 	 */
 	async refreshAgents(): Promise<void> {
 		if (this.service.status !== "ready") return;
+		const current = this.beginRefresh("agents");
 		const list = await this.askAgents().catch(() => undefined);
-		if (!list) return;
-		const was = this.agents.map((a) => `${a.id}|${a.description}|${a.color ?? ""}|${a.initials ?? ""}|${a.scroll ?? ""}|${a.notify !== false ? 1 : 0}|${a.model}|${a.ownModel ? 1 : 0}|${a.onboarded ? 1 : 0}|${a.mode}|${a.thinking}|${a.subscriptions ?? 0}|${a.subscriptionsPaused ? 1 : 0}|${a.modelProblem ?? ""}`).join("\n");
-		const now = list.map((a) => `${a.id}|${a.description}|${a.color ?? ""}|${a.initials ?? ""}|${a.scroll ?? ""}|${a.notify !== false ? 1 : 0}|${a.model}|${a.ownModel ? 1 : 0}|${a.onboarded ? 1 : 0}|${a.mode}|${a.thinking}|${a.subscriptions ?? 0}|${a.subscriptionsPaused ? 1 : 0}|${a.modelProblem ?? ""}`).join("\n");
-		if (was === now) return;
-		const fresh = list.filter((a) => !this.agents.some((x) => x.id === a.id)).map((a) => a.id);
-		const gone = this.agents.filter((a) => !list.some((x) => x.id === a.id)).map((a) => a.id);
+		if (!list || !current() || JSON.stringify(this.agents) === JSON.stringify(list)) return;
+		const before = new Set(this.agents.map((a) => a.id));
+		const after = new Set(list.map((a) => a.id));
+		const fresh = [...after].filter((id) => !before.has(id));
+		const gone = [...before].filter((id) => !after.has(id));
 		const had = this.hasModel;
 		this.agents = list;
 		// The model was lost while still in initial setup (signed out, a server removed): the setup conversation
@@ -2496,7 +2607,7 @@ export class Store extends Model {
 		}
 		// An agent that is gone has no conversations to show.
 		for (const id of gone) {
-			this.conversations.delete(id);
+			this.forgetAgentLists(id);
 			this.shut(this.tabs.filter((x) => x.agent === id && (x.kind === "chat" || x.kind === "task")));
 		}
 		if (gone.length) this.scopeToAgents();
@@ -2516,8 +2627,12 @@ export class Store extends Model {
 			this.saidLater ??= window.setTimeout(() => ((this.saidLater = undefined), void this.refreshSaid(true)), wait);
 			return;
 		}
+		clearTimeout(this.saidLater);
+		this.saidLater = undefined;
 		this.saidAt = Date.now();
+		const current = this.beginRefresh("said");
 		const list = await api.tasks(undefined, 1000).catch(() => undefined);
+		if (!current()) return;
 		// Not read: the titles that are not known stay "new conversation" rather than a skeleton forever.
 		if (!list) return void ((this.titled = true), this.touch());
 		this.said = list.filter((t) => isConversationTurn(t) && !t.session.startsWith("_t") && !t.meta?.compact);
@@ -2534,19 +2649,18 @@ export class Store extends Model {
 	}
 
 	/** O(1) index of conversations by session per agent, refreshed automatically when the underlying array changes. */
-	private convIndex = new Map<string, { list: Conversation[]; map: Map<string, Conversation> }>();
+	private convIndex = new WeakMap<Conversation[], Map<string, Conversation>>();
 
 	private convOf(agent: string, session: string): Conversation | undefined {
 		const list = this.conversations.get(agent);
 		if (!list) return undefined;
-		let entry = this.convIndex.get(agent);
-		if (!entry || entry.list !== list || entry.map.size !== list.length) {
-			const map = new Map<string, Conversation>();
+		let map = this.convIndex.get(list);
+		if (!map || map.size !== list.length) {
+			map = new Map();
 			for (const c of list) map.set(c.session, c);
-			entry = { list, map };
-			this.convIndex.set(agent, entry);
+			this.convIndex.set(list, map);
 		}
-		return entry.map.get(session);
+		return map.get(session);
 	}
 
 	/** Short-lived cache of brief agent details (without the synchronous 5000-file disk walk) for empty conversation cards. */
@@ -2555,19 +2669,21 @@ export class Store extends Model {
 	agentBrief(agent: string): Promise<AgentDetail | undefined> {
 		const now = Date.now();
 		const cached = this.briefDetails.get(agent);
-		if (cached?.value && now - cached.at < 30_000) return Promise.resolve(cached.value);
 		if (cached?.pending) return cached.pending;
+		if (cached?.value && now - cached.at < 30_000) return Promise.resolve(cached.value);
+		const epoch = this.loadEpoch;
 		const pending = api
 			.agentDetail(agent, true)
 			.then((value) => {
-				this.briefDetails.set(agent, { at: Date.now(), value });
+				if (epoch !== this.loadEpoch) return undefined;
+				if (this.briefDetails.get(agent)?.pending === pending) this.briefDetails.set(agent, { at: Date.now(), value });
 				return value;
 			})
 			.catch(() => {
-				this.briefDetails.delete(agent);
+				if (this.briefDetails.get(agent)?.pending === pending) this.briefDetails.delete(agent);
 				return undefined;
 			});
-		this.briefDetails.set(agent, { at: now, value: cached?.value, pending });
+		this.briefDetails.set(agent, { at: now, pending });
 		return pending;
 	}
 
@@ -2700,6 +2816,7 @@ export class Store extends Model {
 		folderView?: FolderView;
 		tree?: { minute: number; list: ConversationNode[] };
 		agentBodies?: Map<string, AgentBody>;
+		rows?: Map<string, Map<string, Conversation>>;
 		lensEmpty?: { empty: boolean; unfilteredEmpty: boolean };
 		allFilterCounts?: Partial<Record<Filter, number>>;
 		searchHits?: { q: string; keys: Set<string> };
@@ -2747,8 +2864,7 @@ export class Store extends Model {
 		return next;
 	}
 
-	private standingMaps(): { bySession: Map<string, Standing>; byAgent: Map<string, Standing> } {
-		const m = this.sideState();
+	private standingMaps(m = this.sideState()): { bySession: Map<string, Standing>; byAgent: Map<string, Standing> } {
 		if (m.standingBySession && m.standingByAgent) return { bySession: m.standingBySession, byAgent: m.standingByAgent };
 		const bySession = new Map<string, Standing>();
 		const byAgent = new Map<string, Standing>();
@@ -2811,7 +2927,7 @@ export class Store extends Model {
 
 	allEntries(): Entry[] {
 		const m = this.sideState();
-		if (!m.allEntries) m.allEntries = this.agents.flatMap((a) => this.agentRows(a.id).map((c) => ({ agent: a.id, c })));
+		if (!m.allEntries) m.allEntries = this.agents.flatMap((a) => Array.from(this.agentRows(a.id, m).values(), (c) => ({ agent: a.id, c })));
 		return m.allEntries;
 	}
 
@@ -2913,10 +3029,16 @@ export class Store extends Model {
 
 	/** Whether a conversation's title or contents match the active (or given lower-case) sidebar search query. */
 	matchesConversation(agent: string, c: Conversation, q = this.searchQuery.trim().toLowerCase()): boolean {
-		if (!q) return true;
-		if (this.titleOf(agent, c.session).toLowerCase().includes(q)) return true;
-		if (c.topic?.toLowerCase().includes(q)) return true;
-		return this.matchesConversationContent(agent, c.session, q);
+		return this.conversationMatcher(q)(agent, c);
+	}
+
+	private conversationMatcher(q: string) {
+		let hits: Set<string> | undefined;
+		return (agent: string, c: Conversation) => {
+			if (!q || this.titleOf(agent, c.session).toLowerCase().includes(q) || c.topic?.toLowerCase().includes(q)) return true;
+			hits ??= this.contentMatchKeys(q);
+			return hits.has(conversationKey(agent, c.session));
+		};
 	}
 
 	/** The view (group-by, sort, filters) for a lens and scope: each single agent keeps its own apart from All agents. */
@@ -3000,12 +3122,12 @@ export class Store extends Model {
 	}
 
 	/** The side bar's order for conversations across agents, by active standing, when each was last used, or title. */
-	private entryOrder(): (x: Entry, y: Entry) => number {
+	private entryOrder(standing: (e: Entry) => Standing | undefined): (x: Entry, y: Entry) => number {
 		return compareBy<Entry>(
 			this.sort(),
 			(e) => e.c.last,
 			(e) => this.titleOf(e.agent, e.c.session),
-			(e) => standingWeight(this.entryStanding(e)),
+			(e) => standingWeight(standing(e)),
 		);
 	}
 
@@ -3084,18 +3206,21 @@ export class Store extends Model {
 	 * automations (whose lists the Work and Automations lenses load themselves, and hand in).
 	 */
 	filterCounts(lens: Lens = this.lens, lists?: AutomationLists | WorkLists): Partial<Record<Filter, number>> {
-		if (lens === "all" && !lists) {
+		if (lens === "all") {
 			const m = this.sideState();
 			if (m.allFilterCounts) return m.allFilterCounts;
-			const entries = this.scopedEntries();
-			const out = Object.fromEntries(FILTERS.all.map((f) => [f, entries.filter((e) => passes([f], e.c.pinned, this.entryStanding(e))).length]));
-			m.allFilterCounts = out;
-			return out;
+			const standing = this.entryStandings();
+			const out = { unread: 0, working: 0, pinned: 0 };
+			const singles = FILTERS.all.map((f) => [f] as const);
+			for (const e of this.scopedEntries()) {
+				const state = standing(e);
+				for (const filter of singles) if (passes(filter, e.c.pinned, state)) out[filter[0]]++;
+			}
+			return (m.allFilterCounts = out);
 		}
 		const count = (filter: Filter): number => {
 			if (lens === "automations") return lists && "sources" in lists ? (automationSections("none", lists, { scope: this.scope, order: [], filters: [filter], main: this.mainId() })[0]?.items.length ?? 0) : 0;
-			if (lens === "work") return lists && "boards" in lists ? (workSections("none", lists, { scope: this.scope, order: [], filters: [filter] })[0]?.items.length ?? 0) : 0;
-			return this.scopedEntries().filter((e) => passes([filter], e.c.pinned, this.entryStanding(e))).length;
+			return lists && "boards" in lists ? (workSections("none", lists, { scope: this.scope, order: [], filters: [filter] })[0]?.items.length ?? 0) : 0;
 		};
 		return Object.fromEntries(FILTERS[lens].map((f) => [f, count(f)]));
 	}
@@ -3158,19 +3283,15 @@ export class Store extends Model {
 		return !this.soleAgent() && !this.groupBys(lens).includes("agent");
 	}
 
-	/** Whether a conversation passes a lens's filters. */
-	private passesFilters(lens: Lens, agent: string, c: Conversation): boolean {
-		return passes(this.lensView(lens).filters, c.pinned, this.standing(agent, [c.session]));
-	}
-
-	/** What a lens's row calls for. */
-	private entryStanding(e: Entry): Standing | undefined {
-		return this.standing(e.agent, [e.c.session]);
+	/** Check the sidebar snapshot once per list, not for each row and sort comparison. */
+	private entryStandings(): (e: Entry) => Standing | undefined {
+		const { bySession } = this.standingMaps();
+		return (e) => bySession.get(conversationKey(e.agent, e.c.session));
 	}
 
 	/** What a list of lens entries calls for: the weightiest standing among them. */
 	entriesStanding(entries: Entry[]): Standing | undefined {
-		return mostStanding(entries.map((e) => this.entryStanding(e)));
+		return mostStanding(entries.map(this.entryStandings()));
 	}
 
 	/** The main agent's id, which a route without `of` belongs to. */
@@ -3186,33 +3307,42 @@ export class Store extends Model {
 	}
 
 	/** Every conversation of an agent's: those it keeps, those only a tab shows yet, or an untouched placeholder when it has none. */
-	private agentRows(id: string): Conversation[] {
-		const list = this.conversations.get(id) ?? [];
-		const rows: Conversation[] = [...list];
+	private agentRows(id: string, memo = this.sideState()): Map<string, Conversation> {
+		const cached = memo.rows?.get(id);
+		if (cached) return cached;
+		const rows = new Map<string, Conversation>();
+		for (const c of this.conversations.get(id) ?? []) rows.set(c.session, c);
 		for (const t of this.tabs) {
 			if (t.kind !== "chat" || t.agent !== id) continue;
-			const at = rows.findIndex((c) => c.session === t.session);
-			// A conversation a tab shows and nothing was said in yet: not in the daemon's list, or there without a time. It is as new as its tab.
-			const eph = t.session.startsWith("_t") ? this.ephemeralMeta.get(t.key) : undefined;
-			if (at < 0) rows.push({ session: t.session, tasks: eph?.tasks ?? 0, last: eph?.last ?? (t.session === "main" ? 0 : t.createdAt), pinned: this.pins.has(t.key), open: true, group: this.placed.get(`${id}:${t.session}`), ...(t.folder ? { folder: t.folder } : {}), ...(t.repo ? { repo: true } : {}), ...(t.worktree ? { worktree: t.worktree } : {}) });
-			else if (!rows[at].tasks) rows[at] = { ...rows[at], last: rows[at].last || (t.session === "main" ? 0 : t.createdAt), pinned: rows[at].pinned || this.pins.has(t.key), open: true, ...(!rows[at].folder && t.folder ? { folder: t.folder } : {}), ...(!rows[at].repo && t.repo ? { repo: true } : {}), ...(!rows[at].worktree && t.worktree ? { worktree: t.worktree } : {}) };
+			const c = rows.get(t.session);
+			if (c?.tasks) continue;
+			// An empty conversation is as new as its tab, even if the daemon hasn't listed it yet.
+			const eph = !c && t.session.startsWith("_t") ? this.ephemeralMeta.get(t.key) : undefined;
+			rows.set(t.session, {
+				...(c ?? { session: t.session, tasks: eph?.tasks ?? 0, group: this.placed.get(t.key) }),
+				last: c?.last || (eph?.last ?? (t.session === "main" ? 0 : t.createdAt)),
+				pinned: c?.pinned || this.pins.has(t.key),
+				open: true,
+				...(!c?.folder && t.folder ? { folder: t.folder } : {}),
+				...(!c?.repo && t.repo ? { repo: true } : {}),
+				...(!c?.worktree && t.worktree ? { worktree: t.worktree } : {}),
+			});
 		}
 		// Any session with an active standing (working, queued, failed, unread, waits) not yet in the daemon list
 		// or open tabs — e.g. a fresh: true ephemeral run in flight, or on an older daemon without ?ephemeral=1 —
 		// gets a row so expanding the agent always reveals whatever raised the collapsed agent's badge.
 		const prefix = `${id}:`;
-		const seen = new Set(rows.map((c) => c.session));
-		const { bySession } = this.standingMaps();
+		const { bySession } = this.standingMaps(memo);
 		for (const key of bySession.keys()) {
 			if (!key.startsWith(prefix)) continue;
 			const session = key.slice(prefix.length);
-			if (seen.has(session)) continue;
-			seen.add(session);
+			if (rows.has(session)) continue;
 			const eph = session.startsWith("_t") ? this.ephemeralMeta.get(key) : undefined;
 			const last = eph?.last || this.busySince.get(key) || this.queuedOf(id, session)?.since || 0;
-			rows.push({ session, tasks: eph?.tasks ?? (last ? 1 : 0), last, pinned: this.pins.has(key), open: false, group: this.placed.get(key) });
+			rows.set(session, { session, tasks: eph?.tasks ?? (last ? 1 : 0), last, pinned: this.pins.has(key), open: false, group: this.placed.get(key) });
 		}
-		if (!rows.length && !(this.groups.get(id)?.groups.length)) rows.push({ session: "main", tasks: 0, last: 0, pinned: false, open: false });
+		if (!rows.size && !this.groups.get(id)?.groups.length) rows.set("main", { session: "main", tasks: 0, last: 0, pinned: false, open: false });
+		(memo.rows ??= new Map()).set(id, rows);
 		return rows;
 	}
 
@@ -3223,8 +3353,8 @@ export class Store extends Model {
 	 */
 	soleConversation(id: string): Conversation | undefined {
 		const rows = this.agentRows(id);
-		const only = rows[0];
-		return rows.length === 1 && only.session === "main" && !only.tasks && !only.name && !only.topic && !only.folder && !only.pinned && !this.titles.has(`${id}:main`) && !(this.groups.get(id)?.groups.length) ? only : undefined;
+		const only = rows.get("main");
+		return rows.size === 1 && only && !only.tasks && !only.name && !only.topic && !only.folder && !only.pinned && !this.titles.has(`${id}:main`) && !(this.groups.get(id)?.groups.length) ? only : undefined;
 	}
 
 	/**
@@ -3236,14 +3366,15 @@ export class Store extends Model {
 		if (!m.agentBodies) m.agentBodies = new Map();
 		const cached = m.agentBodies.get(id);
 		if (cached) return cached;
-		const rows = this.pinnedOnlyHere ? this.agentRows(id).filter((c) => !isPinned(c)) : this.agentRows(id);
-		const filtered = this.lensView("all").filters.length > 0;
+		const all = [...this.agentRows(id, m).values()];
+		const rows = this.pinnedOnlyHere ? all.filter((c) => !isPinned(c)) : all;
+		const filters = this.lensView("all").filters;
+		const { bySession } = this.standingMaps(m);
+		const standing = (c: Conversation) => bySession.get(conversationKey(id, c.session));
 		const q = this.searchQuery.trim().toLowerCase();
-		const keep =
-			filtered || q
-				? (c: Conversation) => (!filtered || this.passesFilters("all", id, c)) && (!q || this.matchesConversation(id, c, q))
-				: undefined;
-		const body = agentBody(rows, this.groups.get(id) ?? { order: "recent", groups: [] }, (session) => this.titleOf(id, session), keep, this.sort(), (c) => this.standing(id, [c.session]));
+		const matches = this.conversationMatcher(q);
+		const keep = filters.length || q ? (c: Conversation) => passes(filters, c.pinned, standing(c)) && matches(id, c) : undefined;
+		const body = agentBody(rows, this.groups.get(id) ?? { order: "recent", groups: [] }, (session) => this.titleOf(id, session), keep, this.sort(), standing);
 		m.agentBodies.set(id, body);
 		return body;
 	}
@@ -3254,12 +3385,14 @@ export class Store extends Model {
 			const levels = this.groupBys("all");
 			const filters = this.lensView("all").filters;
 			const byFolder = levels.includes("folder");
+			const standing = this.entryStandings();
 			const q = this.searchQuery.trim().toLowerCase();
+			const matches = this.conversationMatcher(q);
 			const entries = this.scopedEntries().filter((e) => {
 				if (this.pinnedOnlyHere && isPinned(e.c)) return false;
 				const folder = e.c.worktree?.repo ?? e.c.folder;
 				const pinned = e.c.pinned || (byFolder && Boolean(folder && this.lensPins.has(projectKey(folder))));
-				return passes(filters, pinned, this.entryStanding(e)) && (!q || this.matchesConversation(e.agent, e.c, q));
+				return (!filters.length || passes(filters, pinned, standing(e))) && matches(e.agent, e.c);
 			});
 			return conversationTree(levels, entries, {
 				now: ts,
@@ -3269,10 +3402,10 @@ export class Store extends Model {
 				groupsOf: (id) => this.groups.get(id) ?? { order: "recent", groups: [] },
 				pins: this.lensPins,
 				sort: this.sort(),
-				standing: (e) => this.entryStanding(e),
+				standing,
 				titleOf: (e) => this.titleOf(e.agent, e.c.session),
 				nameOf: (folder) => this.projectName(folder),
-				entryOrder: this.entryOrder(),
+				entryOrder: this.entryOrder(standing),
 			});
 		};
 		if (now === undefined) {
@@ -3295,15 +3428,10 @@ export class Store extends Model {
 	pinnedEntries(): Entry[] {
 		const m = this.sideState();
 		if (m.pinnedEntries) return m.pinnedEntries;
-		const found = new Map<string, Entry>();
-		const add = (agent: string, c: Conversation) => {
-			if (isPinned(c) && !found.has(conversationKey(agent, c.session))) found.set(conversationKey(agent, c.session), { agent, c });
-		};
-		for (const e of this.scopedEntries()) add(e.agent, e.c);
-		// A pinned conversation nothing was said in yet is no entry of the lists by time, and is kept here all the same.
-		for (const a of this.scopedAgents()) for (const c of this.conversations.get(a.id) ?? []) add(a.id, c);
-		const q = this.searchQuery.trim().toLowerCase();
-		m.pinnedEntries = [...found.values()].filter((e) => this.passesFilters("all", e.agent, e.c) && (!q || this.matchesConversation(e.agent, e.c, q))).sort(this.entryOrder());
+		const filters = this.lensView("all").filters;
+		const standing = this.entryStandings();
+		const matches = this.conversationMatcher(this.searchQuery.trim().toLowerCase());
+		m.pinnedEntries = this.scopedEntries().filter((e) => isPinned(e.c) && passes(filters, true, standing(e)) && matches(e.agent, e.c)).sort(this.entryOrder(standing));
 		return m.pinnedEntries;
 	}
 
@@ -3346,8 +3474,9 @@ export class Store extends Model {
 		const m = this.sideState();
 		if (!m.folderView) {
 			const q = this.searchQuery.trim().toLowerCase();
-			const entries = q ? this.scopedEntries().filter((e) => this.matchesConversation(e.agent, e.c, q)) : this.scopedEntries();
-			m.folderView = folderView(entries, { filters: this.lensView("all").filters, standing: (e) => this.entryStanding(e), pins: this.lensPins, sort: this.sort(), titleOf: (e) => this.titleOf(e.agent, e.c.session), nameOf: (folder) => this.projectName(folder) });
+			const matches = this.conversationMatcher(q);
+			const entries = q ? this.scopedEntries().filter((e) => matches(e.agent, e.c)) : this.scopedEntries();
+			m.folderView = folderView(entries, { filters: this.lensView("all").filters, standing: this.entryStandings(), pins: this.lensPins, sort: this.sort(), titleOf: (e) => this.titleOf(e.agent, e.c.session), nameOf: (folder) => this.projectName(folder) });
 		}
 		return m.folderView;
 	}
@@ -3407,8 +3536,9 @@ export class Store extends Model {
 				routes: filtered.flatMap((s) => s.items.flatMap((a) => (a.kind === "route" ? [a.route] : []))),
 			}
 			: lists;
+		const matches = this.conversationMatcher(q);
 		const woke = woken(wokeTargets(shown, this.agents.map((a) => a.id)), this.scopedEntries())
-			.filter((e) => !q || this.matchesConversation(e.agent, e.c, q))
+			.filter((e) => matches(e.agent, e.c))
 			.slice(0, WOKE_SHOWN);
 		return { sections, woke };
 	}
@@ -3509,13 +3639,7 @@ export class Store extends Model {
 
 	/** The task of a conversation closest to the front of its waiting line, if any. */
 	queuedOf(agent: string, session: string): QueuedTask | undefined {
-		const map = this.queued.get(`${agent}:${session}`);
-		if (!map?.size) return undefined;
-		let best: QueuedTask | undefined;
-		for (const q of map.values()) {
-			if (!best || q.position < best.position || (q.position === best.position && q.since < best.since)) best = q;
-		}
-		return best;
+		return firstQueued(this.queued.get(`${agent}:${session}`));
 	}
 
 	/** Active background commands of a conversation that represent ongoing work (excluding parked servers with no open step). */
@@ -3606,16 +3730,33 @@ export class Store extends Model {
 		this.activate(tab);
 	}
 
-	/** Approvals that were asked for before this window was there. (Questions come with the history of their conversation.) */
+	/** Approvals and open questions that were waiting before this window was there. */
 	private async pending(preFetched?: Approval[]): Promise<void> {
+		const epoch = this.loadEpoch;
 		const list = preFetched ?? (await api.approvals().catch(() => [] as Approval[]));
+		if (epoch !== this.loadEpoch) return;
+		const now = Date.now();
 		for (const req of list) {
-			const tab = await this.holderFor(req);
+			if (!this.allApprovals.has(req.id)) this.allApprovals.set(req.id, { req, at: now });
+			const tab = this.tabFor(req);
 			if (!tab || tab.approvals.has(req.id)) continue;
 			tab.approvals.set(req.id, tab.add({ t: "approval", req, state: "open" }));
+			if (!tab.dockOpen) tab.dockOpen = req.id;
 			tab.touch();
 		}
-		this.askNext();
+		await this.refreshOpenQuestions();
+		this.touch();
+		this.badge();
+	}
+
+	/** Reads every open agent question across all conversations so closed/background tabs show in Attention too. */
+	async refreshOpenQuestions(): Promise<void> {
+		const current = this.beginRefresh("questions");
+		const list = await api.questions("open").catch(() => undefined);
+		if (!list || !current()) return;
+		this.allQuestions.clear();
+		for (const q of list) this.allQuestions.set(q.id, q);
+		this.touch();
 		this.badge();
 	}
 
@@ -3668,7 +3809,9 @@ export class Store extends Model {
 	async checkBrowser(): Promise<void> {
 		// The build is fetched onto this computer, for this computer's pine.
 		if (this.remote) return void ((this.browser = undefined), (this.browserChecked = true), this.touch());
+		const current = this.beginRefresh("browser");
 		const over = await api.overview().catch(() => undefined);
+		if (!current()) return;
 		this.browserChecked = true;
 		if (over) this.browser = over.browser;
 		this.touch();
@@ -3685,8 +3828,9 @@ export class Store extends Model {
 
 	/** Asks pine what it has to tell or ask. An older pine has no such list, and then nothing is asked. */
 	async checkNotices(): Promise<void> {
+		const current = this.beginRefresh("notices");
 		const got = await api.notices().catch(() => undefined);
-		if (!got) return;
+		if (!got || !current()) return;
 		this.notices = got.notices;
 		this.touch();
 		// What this page kept of an answer before pine kept them: handed to pine once, so that it is not asked again.
@@ -3700,6 +3844,7 @@ export class Store extends Model {
 			}
 			if (kept === null || !this.notices.some((n) => n.id === id)) continue;
 			if (id === "browser" && kept !== (await api.overview().catch(() => undefined))?.version) continue;
+			if (!current()) return;
 			await this.noticeLater(id);
 		}
 	}
@@ -3752,7 +3897,9 @@ export class Store extends Model {
 	async openSetup(front = true): Promise<void> {
 		const main = this.agents.find((a) => a.main);
 		if (!main) return;
+		const epoch = this.loadEpoch;
 		await this.openTab(main.id, SETUP, front);
+		if (epoch !== this.loadEpoch) return;
 		const key = `${main.id}:${SETUP}`;
 		if (this.pins.has(key)) return;
 		this.pins.add(key);
@@ -3765,8 +3912,9 @@ export class Store extends Model {
 
 	/** Fetch the daemon's skills so `/skill:` autocomplete has them without waiting on a keystroke. */
 	async refreshSkills(): Promise<Skill[]> {
+		const current = this.beginRefresh("skills");
 		const list = await api.skills().catch(() => undefined);
-		if (!list) return this.skills;
+		if (!list || !current()) return this.skills;
 		this.skills = list;
 		this.skillsLoaded = true;
 		this.touch();
@@ -3781,7 +3929,9 @@ export class Store extends Model {
 	async checkSkills(): Promise<void> {
 		const host = this.service?.host ?? "";
 		// An older pine has no such call: nothing to say.
+		const current = this.beginRefresh("unreadSkills");
 		const list = await api.unreadSkills().catch(() => []);
+		if (!current()) return;
 		const said = list.length ? [host, ...list.map((s) => `${s.agent ?? ""} ${s.file}`)].join("\n") : undefined;
 		if (said === this.unread.said) return;
 		if (this.unread.id) toast.close(this.unread.id);
@@ -3948,11 +4098,10 @@ export class Store extends Model {
 		return true;
 	}
 
-	/** Open or close the form that publishes an event as the owner. What waits for an answer is asked once it is closed. */
+	/** Open or close the form that publishes an event as the owner. */
 	setPublishing(open: boolean): void {
 		this.publishing = open;
 		this.touch();
-		if (!open) this.askNext();
 	}
 
 	/** An event published as the owner: true when the daemon took it. */
@@ -4029,8 +4178,8 @@ export class Store extends Model {
 		return t.model ? t.modelProblem : this.agent(t.agent)?.modelProblem;
 	}
 
-	bypassPaused(t: Tab): boolean {
-		return this.modeOf(t) === "bypass" && this.isTainted(t) && !this.bypassWhenTainted && this.sessionModes.get(`${t.agent}:${t.session}`) !== "bypass";
+	bypassPaused(_t: Tab): boolean {
+		return false;
 	}
 
 	private seen(tab: Tab): void {
@@ -4042,9 +4191,25 @@ export class Store extends Model {
 		}
 	}
 
-	/** How many tabs want the owner: shown on the app's icon. */
+	/** How many conversations want the owner (open waiting tabs + background waiting items): shown on the app's icon. */
 	private badge(): void {
-		const n = this.tabs.filter((t) => this.waits(t)).length;
+		const waitingTabs = this.tabs.filter((t) => this.waits(t));
+		const covered = new Set(waitingTabs.filter((t) => t.kind === "chat").map((t) => `${t.agent}:${t.session}`));
+		const coveredApprovals = new Set<string>();
+		for (const t of waitingTabs) for (const id of t.approvals.keys()) coveredApprovals.add(id);
+		const bgKeys = new Set<string>();
+		for (const { req } of this.allApprovals.values()) {
+			if (coveredApprovals.has(req.id)) continue;
+			const who = req.of ?? req.agent;
+			const sess = req.session?.replace(/~u$/, "");
+			const key = sess ? `${who}:${sess}` : `a:${req.id}`;
+			if (!covered.has(key)) bgKeys.add(key);
+		}
+		for (const q of this.allQuestions.values()) {
+			const key = `${q.agent}:${q.session.replace(/~u$/, "")}`;
+			if (!covered.has(key)) bgKeys.add(key);
+		}
+		const n = waitingTabs.length + bgKeys.size;
 		if (n === this.badged) return;
 		this.badged = n;
 		void bridge.badge(n);
@@ -4083,6 +4248,7 @@ export class Store extends Model {
 		if (tab.kind === "chat" && this.opened && !this.fromSidebar && options?.reveal !== false) this.revealConversation(tab.agent, tab.session, true);
 		if (tab.kind === "chat") ((this.chatLast = tab), this.ended.delete(`${tab.agent}:${tab.session}`));
 		this.placeNoModelNotice(tab);
+		this.closeAttentionToastsForTab(tab);
 		this.place(tab);
 		this.dock = dock.setFront(this.dock, tab.item);
 		this.focus = dock.groupHolding(this.dock, tab.item)?.id ?? this.focus;
@@ -4102,7 +4268,6 @@ export class Store extends Model {
 			void this.refreshBoards(tab);
 			void this.refreshDesign(tab);
 		}
-		this.askNext();
 	}
 
 	/** The conversations selected in the side bar ("agent:session"), for what is done to several at once: removed, pinned, moved, dragged. In memory. */
@@ -4214,10 +4379,14 @@ export class Store extends Model {
 	/** The selected conversations there still are, with whose they are; one that is gone meanwhile is forgotten. */
 	selectedEntries(): Entry[] {
 		const found: Entry[] = [];
-		for (const key of [...this.selected]) {
+		if (!this.selected.size) return found;
+		const memo = this.sideState();
+		const agents = new Set(this.agents.map((a) => a.id));
+		for (const key of this.selected) {
 			const at = key.indexOf(":");
 			const agent = key.slice(0, at);
-			const c = this.agent(agent) ? this.agentRows(agent).find((x) => x.session === key.slice(at + 1)) : undefined;
+			const rows = agents.has(agent) ? memo.rows?.get(agent) ?? this.agentRows(agent, memo) : undefined;
+			const c = rows?.get(key.slice(at + 1));
 			if (c) found.push({ agent, c });
 			else this.selected.delete(key);
 		}
@@ -4229,8 +4398,10 @@ export class Store extends Model {
 	 * moved: not one of an outside run, and not a branch that stands under its original (it goes where that goes).
 	 */
 	dragged(agent: string, session: string): Array<{ agent: string; session: string; group?: string; pinned: boolean }> {
-		const entries = this.selected.has(conversationKey(agent, session)) ? this.selectedEntries() : this.agentRows(agent).filter((c) => c.session === session).map((c) => ({ agent, c }));
-		const under = (e: Entry) => Boolean(e.c.branch && e.c.branch.from !== e.c.session && this.agentRows(e.agent).some((c) => c.session === e.c.branch?.from));
+		const memo = this.sideState();
+		const c = this.agentRows(agent, memo).get(session);
+		const entries = this.selected.has(conversationKey(agent, session)) ? this.selectedEntries() : c ? [{ agent, c }] : [];
+		const under = (e: Entry) => Boolean(e.c.branch && e.c.branch.from !== e.c.session && this.agentRows(e.agent, memo).has(e.c.branch.from));
 		return entries.filter((e) => !e.c.session.endsWith("~u") && (e.c.session === session || !under(e))).map((e) => ({ agent: e.agent, session: e.c.session, group: e.c.group, pinned: e.c.pinned }));
 	}
 
@@ -4377,7 +4548,7 @@ export class Store extends Model {
 			this.scope = this.scope.length === 1 ? [agent] : [...this.scope, agent];
 			this.keepSideView();
 		}
-		const c = this.agentRows(agent).find((x) => x.session === session);
+		const c = this.agentRows(agent).get(session);
 		const groups = this.groupBys("all");
 		const keys = revealSectionKeys(groups, agent, c, Boolean(this.soleAgent()), Date.now());
 		const holders =
@@ -4690,9 +4861,14 @@ export class Store extends Model {
 
 	/** Opens a tab on a conversation; `filled` false leaves what it holds to be asked for by the caller (the start). `fresh` skips empty daemon fetches for a brand-new conversation. */
 	async openTab(agent: string, session: string, front = true, filled = true, seed?: Pick<Tab, "folder" | "repo" | "worktree">, fresh = false): Promise<void> {
+		const epoch = this.loadEpoch;
+		if (!this.agent(agent)) {
+			const agents = await this.askAgents().catch(() => this.agents);
+			if (epoch !== this.loadEpoch) return;
+			this.agents = agents;
+		}
 		const existing = this.tabs.find((t) => t.kind === "chat" && t.agent === agent && t.session === session);
 		if (existing) return front ? this.activate(existing) : undefined;
-		if (!this.agent(agent)) this.agents = await this.askAgents().catch(() => this.agents);
 		const info = this.agent(agent);
 		if (!info) return this.flash(`There is no agent called ${agent}.`, "bad");
 		const tab = new Tab("chat", agent, session);
@@ -4737,17 +4913,23 @@ export class Store extends Model {
 			return;
 		}
 		await this.fill(tab);
-		void this.refreshConversations(agent);
+		if (epoch === this.loadEpoch && this.tabs.includes(tab)) void this.refreshConversations(tab.agent);
 	}
 
 	/** Ask for what a conversation holds and show it: the folder, the goal, the last messages, the open steps. */
 	private async fill(tab: Tab): Promise<void> {
 		const { agent, session } = tab;
+		const epoch = this.loadEpoch;
+		const stale = () => epoch !== this.loadEpoch || !this.tabs.includes(tab);
+		if (stale()) return;
+		const boards = ++tab.boardAsked;
+		const programs = this.programReads.get(tab);
 		// Fetch conversation metadata (single `/open` round-trip) and history in one parallel wave; fall back for older daemons.
 		let rawTodos: Todo[] | undefined;
 		const designTick = tab.designAgentTick;
 		const metaPromise = api.openConversation(agent, session).then(
 			(opened) => {
+				if (stale()) return false;
 				tab.folder = opened.folder.folder;
 				tab.repo = opened.folder.repo;
 				tab.workspace = opened.folder.workspace;
@@ -4761,10 +4943,11 @@ export class Store extends Model {
 				if (opened.goal) tab.goal = opened.goal;
 				if (opened.swarm) tab.swarm = opened.swarm;
 				tab.bookmarks = opened.bookmarks ?? [];
-				tab.programs = opened.programs ?? [];
-				tab.programsRead = true;
-				tab.boards = opened.boards ?? [];
-				tab.boardAsked = Date.now();
+				if (programs === this.programReads.get(tab)) {
+					tab.programs = opened.programs ?? [];
+					tab.programsRead = true;
+				}
+				if (boards === tab.boardAsked) tab.boards = opened.boards ?? [];
 				if (opened.design && tab.designAgentTick === designTick) tab.design = sanitizeDesignState(opened.design, EMPTY_DESIGN);
 				else if (!opened.design && tab === this.active) void this.refreshDesign(tab);
 				rawTodos = opened.todos ?? [];
@@ -4779,6 +4962,7 @@ export class Store extends Model {
 				(e) => ({ ok: false as const, e }),
 			),
 		]);
+		if (stale()) return;
 		if (!openedOk) {
 			const [folder, goal, tree, nudge, model, thinking, mode, swarm, bookmarks, todos] = await Promise.all([
 				api.folder(agent, session).catch(() => undefined),
@@ -4792,6 +4976,7 @@ export class Store extends Model {
 				api.bookmarks(agent, session).catch(() => [] as Bookmark[]),
 				api.todos(agent, session).catch(() => [] as Todo[]),
 			]);
+			if (stale()) return;
 			if (folder) {
 				tab.folder = folder.folder;
 				tab.repo = folder.repo;
@@ -4825,7 +5010,9 @@ export class Store extends Model {
 				this.closeTab(tab);
 				return;
 			}
-			sync = (await this.applyHistory(tab, historyRes.v, { refill: false, todos: rawTodos })) ?? sync;
+			const applied = await this.applyHistory(tab, historyRes.v, { epoch, refill: false, todos: rawTodos });
+			if (!applied || stale()) return;
+			sync = applied;
 		} else {
 			tab.note(`Could not load the conversation: ${errText(historyRes.e)}`, "bad");
 		}
@@ -4839,10 +5026,10 @@ export class Store extends Model {
 	private async applyHistory(
 		tab: Tab,
 		raw: Task[],
-		opts: { epoch?: number; refill: boolean; todos?: Todo[] },
+		opts: { epoch: number; refill: boolean; todos?: Todo[] },
 	): Promise<{ done: Set<number>; replayed: Set<number>; replayedSeq: number; runningStarted?: number } | undefined> {
 		const { agent, session } = tab;
-		const stale = () => (opts.epoch !== undefined && opts.epoch !== this.loadEpoch) || (opts.refill && !this.tabs.includes(tab));
+		const stale = () => opts.epoch !== this.loadEpoch || !this.tabs.includes(tab);
 		const done = new Set<number>();
 		const replayed = new Set<number>();
 		let replayedSeq = 0;
@@ -5072,10 +5259,9 @@ export class Store extends Model {
 				}
 			} else {
 				const applied = await this.applyHistory(tab, raw, { epoch, refill: true });
-				if (applied) {
-					sync = applied;
-					refilled = true;
-				}
+				if (!applied || epoch !== this.loadEpoch || !this.tabs.includes(tab)) return;
+				sync = applied;
+				refilled = true;
 			}
 			if (tab !== this.active && !hasRunning) {
 				const finished = history.filter((t) => (t.status === "failed" || (t.status === "done" && !(typeof t.result === "string" && silent(t.result)))) && (!prevRoots.has(t.id) || prevRunning.has(t.id)));
@@ -5145,18 +5331,18 @@ export class Store extends Model {
 		if (changed) this.dirty.add(this);
 	}
 
-	/** Remove a withdrawn waiting message (and any standalone media for it) from a tab; returns what was removed, if still present. */
-	private dropWaiting(tab: Tab, task: number): { item?: Of<"user">; files?: Attachment[] } {
-		const hadRoot = tab.roots.delete(task);
+	/** Remove a withdrawn message and its media. Returns whether the tab changed. */
+	private dropWaiting(tab: Tab, task: number): boolean {
+		const had = tab.roots.delete(task);
 		this.clearQueued(task);
 		const item = tab.items.findLast((x): x is Of<"user"> => x.t === "user" && (x.steer?.task === task || x.task === task));
-		if (!item) return hadRoot ? {} : {};
-		const files = this.sentFiles.get(item);
+		if (!item) return had;
+		this.sentFiles.delete(item);
 		const imgPrefix = `/tasks/${task}/images/`;
 		tab.items = tab.items.filter((x) => x !== item && !(x.t === "media" && (x.waits === task || x.url.includes(imgPrefix))));
 		const ai = tab.awaiting.findIndex((p) => p === said(item));
 		if (ai >= 0) tab.awaiting.splice(ai, 1);
-		return { item, files };
+		return true;
 	}
 
 	/** The owner's message that waits is known now as the task it waits as. */
@@ -5167,6 +5353,7 @@ export class Store extends Model {
 	/** A message that waited is in the conversation where it stands: its turn started, it was read, or its work ended. */
 	private unwait(tab: Tab, mine: Item): void {
 		if (!mine.waits) return;
+		if (mine.t === "user") this.sentFiles.delete(mine);
 		mine.waits = undefined;
 		mine.v++;
 		// Keep non-waiting items ahead of any that still wait, so later work lands above what is still waiting.
@@ -5180,7 +5367,10 @@ export class Store extends Model {
 	}
 
 	private unwaitTask(tab: Tab, task: number): void {
-		for (const it of [...tab.items]) if (it.waits === task) this.unwait(tab, it);
+		for (const it of [...tab.items]) {
+			if (it.waits === task) this.unwait(tab, it);
+			else if (it.t === "user" && it.task === task) this.sentFiles.delete(it);
+		}
 	}
 
 	/**
@@ -5491,7 +5681,7 @@ export class Store extends Model {
 
 	/** Enrich a conversation reference with known title, group, and last activity, then attach it to `tab`. */
 	addReference(tab: Tab, ref: { agent: string; session: string; title?: string; group?: string; last?: number }): boolean {
-		const conv = this.conversations.get(ref.agent)?.find((c) => c.session === ref.session);
+		const conv = this.convOf(ref.agent, ref.session);
 		const title = ref.title?.trim() || (conv ? this.titleOf(ref.agent, ref.session) : ref.session);
 		const group = ref.group?.trim() || conv?.group;
 		const last = ref.last ?? conv?.last;
@@ -5568,12 +5758,33 @@ export class Store extends Model {
 		return out;
 	}
 
+	private clearPreviews(agent?: string): void {
+		const count = this.conversationPreviews.size;
+		if (!agent) this.conversationPreviews.clear();
+		else for (const key of this.conversationPreviews.keys()) if (key.startsWith(`${agent}:`)) this.conversationPreviews.delete(key);
+		if (this.conversationPreviews.size !== count) PREVIEWS.touch();
+	}
+
+	private invalidatePreview(agent: string, session: string): void {
+		const key = conversationKey(agent, session);
+		const cached = this.conversationPreviews.get(key);
+		if (!cached) return;
+		this.conversationPreviews.delete(key);
+		// A card still waiting for its first answer won't see a change in readiness.
+		if (cached.loading) void this.loadConversationPreview(agent, session);
+		PREVIEWS.touch();
+	}
+
 	/** Current preview data for `(agent, session)`: prefers live open tab, falls back to lazy cache. */
 	conversationPreview(agent: string, session: string): ConversationPreviewData | undefined {
 		const tab = this.tabs.find((t) => t.kind === "chat" && t.agent === agent && t.session === session && t.loaded);
 		if (tab) {
-			const conv = this.conversations.get(tab.agent)?.find((c) => c.session === tab.session);
-			return buildPreviewFromTab(tab, this.openQuestions(tab)?.asked, conv?.last);
+			const last = this.convOf(agent, session)?.last;
+			const cached = this.tabPreviews.get(tab);
+			if (cached && cached.v === tab.v && cached.stream === tab.streamModel.v && cached.data.last === last) return cached.data;
+			const data = buildPreviewFromTab(tab, this.openQuestions(tab)?.asked, last);
+			this.tabPreviews.set(tab, { v: tab.v, stream: tab.streamModel.v, data });
+			return data;
 		}
 		return this.conversationPreviews.get(`${agent}:${session}`);
 	}
@@ -5582,33 +5793,38 @@ export class Store extends Model {
 	async loadConversationPreview(agent: string, session: string): Promise<ConversationPreviewData> {
 		const key = `${agent}:${session}`;
 		const existing = this.conversationPreview(agent, session);
-		if (existing && !existing.loading) return existing;
-		if (this.conversationPreviewPending.has(key)) return existing ?? { loading: true, messages: [], totalMessages: 0 };
-		this.conversationPreviewPending.add(key);
-		this.conversationPreviews.set(key, { loading: true, messages: [], totalMessages: 0 });
+		if (existing) return existing;
+		// The loading entry is also the request token: invalidating it retires this read.
+		const loading: ConversationPreviewData = { loading: true, messages: [], totalMessages: 0 };
+		this.conversationPreviews.set(key, loading);
+		let preview: ConversationPreviewData;
 		try {
 			const [tasks, todos] = await Promise.all([
 				api.history(agent, session, 60),
 				api.todos(agent, session).catch(() => [] as Todo[]),
 			]);
-			const conv = this.conversations.get(agent)?.find((c) => c.session === session);
+			if (this.conversationPreviews.get(key) !== loading) return loading;
 			const hasRunning = tasks.some((t) => isConversationTurn(t) && t.status === "running");
 			const liveRes = hasRunning ? await api.live(agent, session).catch(() => undefined) : undefined;
-			const preview = buildPreviewFromHistory(tasks, conv, liveRes?.events, todos);
-			this.conversationPreviews.set(key, preview);
-			PREVIEWS.touch();
-			return preview;
+			if (this.conversationPreviews.get(key) !== loading) return loading;
+			preview = buildPreviewFromHistory(tasks, this.convOf(agent, session), liveRes?.events, todos);
 		} catch {
-			const conv = this.conversations.get(agent)?.find((c) => c.session === session);
-			const fallback: ConversationPreviewData = conv
+			if (this.conversationPreviews.get(key) !== loading) return loading;
+			const conv = this.convOf(agent, session);
+			preview = conv
 				? { messages: [], totalMessages: 0, ...(conv.last ? { last: conv.last } : {}) }
 				: { missing: true, messages: [], totalMessages: 0 };
-			this.conversationPreviews.set(key, fallback);
-			PREVIEWS.touch();
-			return fallback;
-		} finally {
-			this.conversationPreviewPending.delete(key);
 		}
+		this.conversationPreviews.set(key, preview);
+		// Hovering down a long sidebar shouldn't retain sixty turns for every row ever visited.
+		if (this.conversationPreviews.size > 64) {
+			for (const [oldest, data] of this.conversationPreviews) {
+				if (!data.loading && oldest !== key) this.conversationPreviews.delete(oldest);
+				if (this.conversationPreviews.size <= 64) break;
+			}
+		}
+		PREVIEWS.touch();
+		return preview;
 	}
 
 	/** Cached explanation of what created an ephemeral `_t...` session, for the sidebar chip tooltip. */
@@ -5661,7 +5877,7 @@ export class Store extends Model {
 					}
 				}
 			} finally {
-				this.ephemeralOriginPending.delete(key);
+				if (epoch === this.loadEpoch) this.ephemeralOriginPending.delete(key);
 			}
 		})();
 	}
@@ -5685,7 +5901,7 @@ export class Store extends Model {
 
 	/** Compact non-redundant footer metadata for `(agent, session)`. */
 	previewMetadata(agent: string, session: string, opts?: { hideContextLabel?: boolean }): PreviewMetadata {
-		const conv = this.conversations.get(agent)?.find((c) => c.session === session);
+		const conv = this.convOf(agent, session);
 		const tab = this.tabs.find((t) => t.kind === "chat" && t.agent === agent && t.session === session);
 		const worktree = conv?.worktree ?? tab?.worktree;
 		const folder = conv?.folder ?? tab?.folder;
@@ -5730,7 +5946,10 @@ export class Store extends Model {
 			await this.openTab(agent, session, true, false);
 			tab = this.tabs.find((t) => t.kind === "chat" && t.key === key);
 			if (!tab) return;
-			void this.fill(tab).then(() => this.refreshConversations(agent));
+			const dropped = tab;
+			void this.fill(dropped).then(() => {
+				if (this.tabs.includes(dropped)) void this.refreshConversations(dropped.agent);
+			});
 		}
 		if (!dock.findGroup(this.dock, to.group)) this.activate(tab);
 		else if (to.edge && to.window) this.splitWindow(tab.item, to.edge);
@@ -5798,6 +6017,7 @@ export class Store extends Model {
 		const wasActive = Boolean(this.active && tabs.includes(this.active));
 		const holder = wasActive && this.active ? dock.groupHolding(this.dock, this.active.item) : undefined;
 		this.tabs = this.tabs.filter((t) => !tabs.includes(t));
+		if (this.chatLast && tabs.includes(this.chatLast)) this.chatLast = undefined;
 		this.recentTabs = this.recentTabs.filter((t) => this.tabs.includes(t));
 		for (const tab of tabs) this.dock = dock.remove(this.dock, tab.item);
 		return { holder, wasActive };
@@ -5847,24 +6067,12 @@ export class Store extends Model {
 		// What a closed tab was asked stays open in the daemon: it goes to the tab it would have gone to had this one not been there.
 		// A tab that went to another window takes it along: that window shows it.
 		for (const tab of tabs) {
-			if (!detach) for (const item of tab.approvals.values()) if (this.agent(item.req.agent)) void this.holderFor(item.req).then((to) => to && this.takeAsk(to, item.req, false));
 			tab.approvals.clear();
 		}
-		for (const agent of new Set(tabs.map((t) => t.agent))) void this.refreshConversations(agent);
+		for (const agent of new Set(tabs.filter((t) => t.kind === "chat").map((t) => t.agent))) if (this.agent(agent)) void this.refreshConversations(agent);
 	}
 
-	/**
-	 * The tab an approval or a question is shown in: the one of its conversation, else another of its agent's, else the one
-	 * in front. With no tab open at all, the agent's main conversation is opened for it, so that it can be answered.
-	 */
-	private async holderFor(req: Approval): Promise<Tab | undefined> {
-		const tab = this.tabFor(req) ?? this.tabs.find((t) => t.kind === "chat" && t.agent === req.agent) ?? this.active;
-		if (tab || !this.agent(req.agent)) return tab;
-		await this.openTab(req.agent, "main");
-		return this.tabs.find((t) => t.kind === "chat" && t.agent === req.agent && t.session === "main");
-	}
-
-	/** Show an open approval or question in a tab: its card, the tab's "!", and its dialog when the tab is in front. */
+	/** Show an open approval or question in a tab's inline composer rail, with the tab's badge and OS alert when unfocused. */
 	private takeAsk(tab: Tab, req: Approval, fresh: boolean): void {
 		if (tab.approvals.has(req.id)) return;
 		if (fresh) this.endWork(tab);
@@ -5872,12 +6080,18 @@ export class Store extends Model {
 		if (fresh) {
 			const n = formatApprovalNotification(req, this.notificationContext(tab));
 			this.attention(n.title, n.body, tab, n.options, req.agent);
+			// Reveal a folded rail when a fresh request arrives, without yanking focus off another item already expanded.
+			if (tab.dockFolded) {
+				tab.dockFolded = false;
+				tab.folded = undefined;
+				if (!tab.dockOpen) tab.dockOpen = req.id;
+			} else if (!tab.dockOpen) {
+				tab.dockOpen = req.id;
+			}
 		}
 		tab.touch();
 		this.touch();
 		this.badge();
-		if (fresh && !isPick(req) ? tab === this.active && !this.asking && !this.picker && !this.publishing : false) this.ask(req.id);
-		else if (tab === this.active) this.askNext();
 	}
 
 	cycle(by: number): void {
@@ -6313,11 +6527,13 @@ export class Store extends Model {
 
 	/** Refreshes open tabs and sidebar rows for several conversations whose worktrees changed. */
 	private async followWorktrees(items: Array<{ agent: string; session: string }>): Promise<void> {
+		const epoch = this.loadEpoch;
 		this.worktreeCache = undefined;
 		const open = items.filter(({ agent, session }) => this.tabs.some((t) => t.kind === "chat" && t.agent === agent && t.session === session));
 		await Promise.all(
 			open.map(async ({ agent, session }) => {
 				const [folder, tree] = await Promise.all([api.folder(agent, session).catch(() => undefined), api.worktree(agent, session).catch(() => undefined)]);
+				if (epoch !== this.loadEpoch) return;
 				const worktree = tree?.worktree ? { branch: tree.worktree.branch, base: tree.worktree.base, path: tree.worktree.path, repo: tree.worktree.repo } : undefined;
 				for (const t of this.tabs)
 					if (t.kind === "chat" && t.agent === agent && t.session === session) {
@@ -6329,8 +6545,9 @@ export class Store extends Model {
 					}
 			}),
 		);
+		if (epoch !== this.loadEpoch) return;
 		await Promise.all([...new Set(items.map((i) => i.agent))].map((agent) => this.refreshConversations(agent)));
-		void this.refreshGit(true);
+		if (epoch === this.loadEpoch) void this.refreshGit(true);
 	}
 
 	/** Move a conversation into a worktree of its folder's repository. */
@@ -6587,9 +6804,11 @@ export class Store extends Model {
 			this.convAgain.add(id);
 			return running;
 		}
+		const epoch = this.loadEpoch;
 		const run = (async () => {
 			try {
 				const [list, groups] = await Promise.all([api.sessions(id).catch(() => undefined), api.groups(id).catch(() => undefined)]);
+				if (epoch !== this.loadEpoch || !this.agent(id)) return;
 				// Not read: the agent shows its real group (its main line) rather than a skeleton forever, unless it was read before.
 				if (!this.conversations.has(id) || list) this.conversations.set(id, list ?? []);
 				if (!this.groups.has(id) || groups) this.groups.set(id, groups ?? { order: "recent", groups: [] });
@@ -6605,7 +6824,7 @@ export class Store extends Model {
 				}
 				this.briefDetails.delete(id);
 			} finally {
-				this.convInFlight.delete(id);
+				if (epoch === this.loadEpoch) this.convInFlight.delete(id);
 			}
 			if (this.convAgain.delete(id)) await this.refreshOneAgent(id);
 		})();
@@ -6614,8 +6833,10 @@ export class Store extends Model {
 	}
 
 	async refreshConversations(agent?: string): Promise<void> {
+		const epoch = this.loadEpoch;
 		const ids = agent ? [agent] : this.agents.map((a) => a.id);
 		await Promise.all(ids.map((id) => this.refreshOneAgent(id)));
+		if (epoch !== this.loadEpoch) return;
 		this.titled = true;
 		this.touch();
 		this.syncShareTargets();
@@ -6655,6 +6876,7 @@ export class Store extends Model {
 	async refreshGit(fresh = false): Promise<void> {
 		if (this.service.status !== "ready") return;
 		if (!this.hasGit()) {
+			this.gitAsked++;
 			if (this.gitFolders.size || this.gitWorktrees.size) {
 				this.gitFolders.clear();
 				this.gitWorktrees.clear();
@@ -6692,7 +6914,9 @@ export class Store extends Model {
 
 	async refreshTaints(): Promise<void> {
 		try {
+			const current = this.beginRefresh("status");
 			const s = await api.status();
+			if (!current()) return;
 			const snap = () => JSON.stringify({
 				bypassWhenTainted: this.bypassWhenTainted,
 				taints: [...this.taints],
@@ -6708,8 +6932,10 @@ export class Store extends Model {
 			this.sessionModes.clear();
 			this.bypassWhenTainted = s.bypassWhenTainted === true;
 			// What is at work right now, as the daemon has it: events only tell what happened since this window opened.
+			const live = new Map(s.running.map((r) => [r.task, `${r.agent}:${r.session}`]));
 			for (const [key, tasks] of this.busy) {
-				if (!s.running.some((r) => `${r.agent}:${r.session}` === key && tasks.has(r.task))) {
+				for (const task of tasks) if (live.get(task) !== key) tasks.delete(task);
+				if (!tasks.size) {
 					this.busy.delete(key);
 					this.busySince.delete(key);
 				}
@@ -6745,10 +6971,7 @@ export class Store extends Model {
 					tab.touch();
 				}
 			}
-			const liveIds = new Set(s.running.map((r) => r.task));
-			for (const id of [...this.subtasks.keys()]) {
-				if (!liveIds.has(id)) this.subtasks.delete(id);
-			}
+			for (const id of this.subtasks.keys()) if (!live.has(id)) this.subtasks.delete(id);
 			for (const r of s.running) {
 				if (r.kind === "subagent" || (r.kind === "delegate" && String(r.session).startsWith("_t"))) {
 					if (r.origin?.agent && r.origin?.session) {
@@ -6834,7 +7057,7 @@ export class Store extends Model {
 		// (Several changes in a row ask several times: only the answer to the last question counts.)
 		const asked = ++tab.boardAsked;
 		const list = await api.boards(tab.agent, tab.session).catch(() => undefined);
-		if (!list || asked !== tab.boardAsked) return;
+		if (!list || asked !== tab.boardAsked || !this.tabs.includes(tab)) return;
 		tab.boards = list;
 		tab.boardTick++;
 		tab.touch();
@@ -6853,17 +7076,23 @@ export class Store extends Model {
 		tab.touch();
 	}
 
+	private programReads = new WeakMap<Tab, { pending: boolean }>();
+
 	/** Poll running programs on the timer only when something may have started or ended, or the Running view is open. */
 	private tickPrograms(): void {
 		const t = this.active;
-		if (!t || t.kind !== "chat" || this.service.status !== "ready") return;
+		if (!t || t.kind !== "chat" || this.service.status !== "ready" || this.programReads.get(t)?.pending) return;
 		if (!t.programsRead || t.programs.length || t.busy || this.backgrounds.has(`${t.agent}:${t.session}`) || Date.now() < t.programsWatchUntil || (this.shown("code") && this.codeView === "running")) void this.pollPrograms();
 	}
 
 	private async pollPrograms(): Promise<void> {
 		const t = this.active;
 		if (!t || t.kind !== "chat" || this.service.status !== "ready") return;
+		const read = { pending: true };
+		this.programReads.set(t, read);
 		const list = await api.programs(t.agent, t.session).catch(() => undefined);
+		read.pending = false;
+		if (read !== this.programReads.get(t) || !this.tabs.includes(t)) return;
 		// A failed poll still ends the first read: Running shows its empty state rather than skeleton lines forever.
 		if (!list) return void (!t.programsRead && ((t.programsRead = true), t.touch()));
 		const portsChanged = list.length !== t.programs.length || list.some((p, i) => p.id !== t.programs[i]?.id || p.ports.join(",") !== t.programs[i]?.ports.join(","));
@@ -7000,7 +7229,6 @@ export class Store extends Model {
 		let attachedMode = false;
 
 		const rollback = async () => {
-			if (attachedMode) await api.setMode(tab.agent, null, tab.session).catch(() => {});
 			if (attachedReasoning) await api.setThinking(tab.agent, null, tab.session).catch(() => {});
 			if (attachedModel) await api.setModel(tab.agent, null, tab.session).catch(() => {});
 			if (attachedGroup) {
@@ -7016,6 +7244,7 @@ export class Store extends Model {
 				this.bumpOwnFolder(key, 1);
 				await api.setFolder(tab.agent, tab.session, null).catch(() => this.bumpOwnFolder(key, -1));
 			}
+			if (attachedMode) await api.setMode(tab.agent, null, tab.session).catch(() => {});
 			tab.folder = setup.folder;
 			tab.repo = setup.repo;
 			tab.draftSetup = setup;
@@ -7028,6 +7257,17 @@ export class Store extends Model {
 		};
 
 		try {
+			// Apply mode before folder so bypass drafts can open pine's own code or home folder.
+			if (tab.mode) {
+				const gen = this.propState("mode", tab.agent, tab.session);
+				const write = ++gen.write;
+				const res = await api.setMode(tab.agent, tab.mode, tab.session);
+				attachedMode = true;
+				if (gen.write === write) {
+					gen.follow++;
+					tab.mode = res.override;
+				}
+			}
 			if (setup.folder) {
 				this.bumpOwnFolder(key, 1);
 				try {
@@ -7077,16 +7317,6 @@ export class Store extends Model {
 				if (gen.write === write) {
 					gen.follow++;
 					tab.reasoning = res.override;
-				}
-			}
-			if (tab.mode) {
-				const gen = this.propState("mode", tab.agent, tab.session);
-				const write = ++gen.write;
-				const res = await api.setMode(tab.agent, tab.mode, tab.session);
-				attachedMode = true;
-				if (gen.write === write) {
-					gen.follow++;
-					tab.mode = res.override;
 				}
 			}
 		} catch (e) {
@@ -7219,6 +7449,10 @@ export class Store extends Model {
 			this.titles.set(titleKey, short(oneLine(firstLine), 48));
 			setTitle = true;
 		}
+		// An owner message in this conversation answers any open questions it had.
+		for (const [qid, q] of this.allQuestions) {
+			if (q.agent === tab.agent && q.session === tab.session) this.allQuestions.delete(qid);
+		}
 		tab.touch();
 		// What it answered is no longer open: the tab's mark and the app's icon say so at once.
 		this.touch();
@@ -7247,6 +7481,7 @@ export class Store extends Model {
 				if (!mine.steer.read && tab.running.has(steered)) this.waitAs(tab, mine, task);
 				else this.unwait(tab, mine);
 			}
+			if (tab.running.has(task) || mine.steer?.read) this.sentFiles.delete(mine);
 			if (this.sentAs(tab, mine, task, steered) || tab.queued.has(task)) tab.touch();
 			if (steered !== undefined) {
 				this.flash(`Sent to the agent while it works. Use ${shortcut("⌥↩")} to queue a message until the agent is done instead.`, "muted", 3000);
@@ -7461,7 +7696,8 @@ export class Store extends Model {
 		const key = `${t.agent}:${t.session}`;
 		this.taints.delete(key);
 		this.titles.delete(key);
-		const conv = this.conversations.get(t.agent)?.find((c) => c.session === t.session);
+		this.invalidatePreview(t.agent, t.session);
+		const conv = this.convOf(t.agent, t.session);
 		if (conv) conv.topic = undefined;
 		t.note("Fresh conversation");
 		t.touch();
@@ -7613,31 +7849,9 @@ export class Store extends Model {
 			this.touch();
 			return;
 		}
-		let anyway = false;
-		await this.refreshTaints();
-		if (nextMode === "bypass" && this.isTainted(t) && !this.bypassWhenTainted) {
-			// Bypass normally stops applying once a conversation has read outside content. Make that a choice, not a surprise.
-			const choice = await this.pick({
-				title: "This conversation has read outside content",
-				items: [
-					{ value: "new", label: "Bypass in a new, clean conversation", about: "recommended" },
-					{ value: "anyway", label: "Bypass here anyway", about: "what it read could steer an agent that has access to your whole account", tone: "bad" },
-					{ value: "cancel", label: "Cancel" },
-				],
-			});
-			if (!choice || choice === "cancel") return;
-			if (choice === "anyway") anyway = true;
-			else {
-				const next = sessionName();
-				if (!(await this.attempt(() => api.setMode(t.agent, nextMode, next)))) return;
-				await this.openTab(t.agent, next);
-				this.active?.note(`This conversation is in bypass mode. The agent no longer asks for approval, and the shell and file tools can reach your whole account and the network.`, "warn");
-				return void this.active?.touch();
-			}
-		}
 		const gen = this.propState("mode", t.agent, t.session);
 		const write = ++gen.write;
-		const res = await this.attempt(() => api.setMode(t.agent, nextMode, t.session, anyway));
+		const res = await this.attempt(() => api.setMode(t.agent, nextMode, t.session, false));
 		if (!res) return;
 		if (gen.write === write) {
 			gen.follow++;
@@ -7760,11 +7974,8 @@ export class Store extends Model {
 		const done = await this.attempt(() => api.renameSession(agent, session, to));
 		if (!done) return undefined;
 		for (const t of this.tabs) if (t.kind === "chat" && t.agent === agent && t.session === session) ((t.session = done.session), t.touch());
-		const conv = this.conversations.get(agent)?.find((c) => c.session === session);
-		if (conv) {
-			conv.session = done.session;
-			conv.name = done.name;
-		}
+		const list = this.conversations.get(agent);
+		if (list) this.conversations.set(agent, list.map((c) => c.session === session ? { ...c, session: done.session, name: done.name } : c));
 		if (this.conversationPreviews.delete(`${agent}:${session}`)) PREVIEWS.touch();
 		this.saveTabs();
 		this.touch();
@@ -7821,6 +8032,9 @@ export class Store extends Model {
 			this.taints.delete(key);
 			this.sessionModes.delete(key);
 			this.placed.delete(key);
+			this.envDrafts().delete(key);
+			this.codeFiles.delete(key);
+			this.scrolls.delete(`chat:${key}`);
 			if (this.conversationPreviews.delete(key)) PREVIEWS.touch();
 			this.selected.delete(conversationKey(agent, session));
 			const list = this.conversations.get(agent);
@@ -7833,10 +8047,7 @@ export class Store extends Model {
 		}
 		const { holder, wasActive } = this.removeFromDock(showing);
 		for (const tab of showing) tab.approvals.clear();
-		if (!newer) {
-			this.envDrafts().delete(key);
-			void bridge.termClose(key).catch(() => {});
-		}
+		if (!newer) void bridge.termClose(key).catch(() => {});
 		this.restoreAfterClose(holder, wasActive, undefined, true);
 	}
 
@@ -7909,8 +8120,8 @@ export class Store extends Model {
 	// ---- approvals and questions -------------------------------------------------------------------
 
 	/** True when the daemon took the decision; `quiet` says nothing when it did not (the caller does). */
-	async decide(id: string, allow: boolean, always = false, values?: Record<string, string>, quiet = false): Promise<boolean> {
-		const r = await this.attempt(() => api.decide(id, allow, always, values));
+	async decide(id: string, allow: boolean, always = false, values?: Record<string, string>, quiet = false, persist = false): Promise<boolean> {
+		const r = await this.attempt(() => api.decide(id, allow, always, values, persist));
 		if (r && !r.decided && !quiet) this.flash("That request was already answered.");
 		return Boolean(r?.decided);
 	}
@@ -8034,16 +8245,14 @@ export class Store extends Model {
 	shownQuestions(tab: Tab): Of<"questions"> | undefined {
 		if (!this.questionCards) return undefined;
 		const open = this.openQuestions(tab);
-		return open && tab.folded !== open.task ? open : undefined;
+		return open && !tab.dockFolded && tab.folded !== open.task ? open : undefined;
 	}
 
 	/** Fold the open questions' card away, or bring it back (`FoldButton` in the card's corner, `FoldedCard` in its place). */
 	foldQuestions(tab: Tab, fold: boolean): void {
 		const open = this.openQuestions(tab);
 		if (!open) return;
-		tab.folded = fold ? open.task : undefined;
-		tab.touch();
-		this.touch();
+		this.foldDock(tab, fold);
 	}
 
 	/** Whether a tab waits for the owner: an approval, or questions that are open (its "!", the app's icon). */
@@ -8114,6 +8323,8 @@ export class Store extends Model {
 		const clamped = Math.max(0, Math.min(index, Math.max(0, questions.length - 1)));
 		const prev = tab.questionDraft?.task === task ? tab.questionDraft : undefined;
 		tab.folded = undefined;
+		tab.dockFolded = false;
+		tab.dockOpen = "questions";
 		tab.questionDraft = {
 			task,
 			picked: prev ? prev.picked.map((p) => [...p]) : questions.map(() => []),
@@ -8149,8 +8360,10 @@ export class Store extends Model {
 	/** Answer the open questions from their card: an ordinary message of the owner's, which starts the agent's next turn. */
 	async answerQuestions(tab: Tab, text: string): Promise<void> {
 		tab.questionDraft = undefined;
+		if (tab.dockOpen === "questions") tab.dockOpen = undefined;
 		tab.touchDraft();
 		await this.submit(tab, text, "steer", true);
+		this.reconcileDock(tab);
 	}
 
 	/** A question a turn asked, live: it joins the turn's questions, at its place, after the work before it. */
@@ -8163,18 +8376,110 @@ export class Store extends Model {
 		}
 		item.asked[at] = question;
 		item.v++;
+		if (at === 0 && tab.dockFolded && tab.approvals.size === 0) {
+			tab.dockFolded = false;
+			tab.folded = undefined;
+			tab.dockOpen = "questions";
+		}
 		// The tab's mark and the side bar's say that it waits for the owner.
 		this.dirty.add(tab).add(this);
 	}
 
+	/**
+	 * Every waiting item docked above a tab's composer, in order: approvals, secret/token inputs,
+	 * this conversation's sign-in choices, and (when question cards are on) open questions.
+	 */
+	dockItems(tab: Tab): ComposerDockItem[] {
+		const out: ComposerDockItem[] = [];
+		for (const item of tab.approvals.values()) {
+			if (isPick(item.req) && !this.ownAsk(tab, item.req)) continue;
+			const kind: "approval" | "token" | "choice" = isPick(item.req) ? "choice" : item.req.inputs?.length ? "token" : "approval";
+			out.push({ id: item.req.id, kind, item });
+		}
+		if (tab.kind === "chat" && this.questionCards) {
+			const open = this.openQuestions(tab);
+			if (open) out.push({ id: "questions", kind: "questions", item: open });
+		}
+		return out;
+	}
+
+	/** The single expanded item id in a tab's composer rail, or undefined when folded or manually collapsed. */
+	expandedDockId(tab: Tab): string | undefined {
+		if (tab.dockFolded) return undefined;
+		const items = this.dockItems(tab);
+		if (!items.length) return undefined;
+		if (tab.dockOpen === "" && items.length > 1) return undefined;
+		if (tab.dockOpen && items.some((i) => i.id === tab.dockOpen)) return tab.dockOpen;
+		return items[0].id;
+	}
+
+	/** Expand one row of a tab's rail (collapsing any other row), or collapse it if already expanded. */
+	toggleDockItem(tab: Tab, id: string): void {
+		const items = this.dockItems(tab);
+		if (tab.dockFolded) {
+			this.foldDock(tab, false);
+			tab.dockOpen = id;
+			tab.touch();
+			this.touch();
+			return;
+		}
+		if (this.expandedDockId(tab) === id) {
+			if (items.length <= 1) return this.foldDock(tab, true);
+			tab.dockOpen = "";
+		} else {
+			tab.dockOpen = id;
+			this.later.delete(id);
+		}
+		tab.touch();
+		this.touch();
+	}
+
+	/** Fold a tab's whole composer rail into its 1-line summary bar, or expand it again. */
+	foldDock(tab: Tab, fold: boolean): void {
+		tab.dockFolded = fold;
+		const openQ = this.openQuestions(tab);
+		if (fold) {
+			if (openQ) tab.folded = openQ.task;
+			for (const a of tab.approvals.values()) if (isPick(a.req) && this.ownAsk(tab, a.req)) this.later.add(a.req.id);
+		} else {
+			tab.folded = undefined;
+			for (const a of tab.approvals.values()) if (isPick(a.req)) this.later.delete(a.req.id);
+			const items = this.dockItems(tab);
+			if (!tab.dockOpen || !items.some((i) => i.id === tab.dockOpen)) tab.dockOpen = items[0]?.id;
+		}
+		tab.touch();
+		this.touch();
+	}
+
+	/** Toggle whether a rail with 4+ waiting items shows all rows instead of capping to 3. */
+	setDockShowAll(tab: Tab, showAll: boolean): void {
+		tab.dockShowAll = showAll;
+		tab.touch();
+		this.touch();
+	}
+
+	/** Keep rail fold/overflow/selection tidy after an item settles. */
+	private reconcileDock(tab: Tab): void {
+		const items = this.dockItems(tab);
+		if (!items.length) {
+			tab.dockFolded = false;
+			tab.dockShowAll = false;
+			tab.dockOpen = undefined;
+			return;
+		}
+		if (items.length <= 3) tab.dockShowAll = false;
+		if (tab.dockOpen && !items.some((i) => i.id === tab.dockOpen)) tab.dockOpen = items[0].id;
+	}
+
 	/** The sign-in choice of a conversation whose card is shown above its composer: the first of its own that is open and not folded. */
 	openChoice(tab: Tab): Of<"approval"> | undefined {
+		if (tab.dockFolded) return undefined;
 		return [...tab.approvals.values()].find((a) => isPick(a.req) && !this.later.has(a.req.id) && this.ownAsk(tab, a.req));
 	}
 
-	/** A sign-in choice of this conversation's own that the owner folded: its card comes back by the line in its place (`FoldedCard`). */
+	/** A sign-in choice of this conversation's own that the owner folded: dismissed if they send an ordinary message instead. */
 	hiddenChoice(tab: Tab): Of<"approval"> | undefined {
-		return [...tab.approvals.values()].find((a) => isPick(a.req) && this.later.has(a.req.id) && this.ownAsk(tab, a.req));
+		return [...tab.approvals.values()].find((a) => isPick(a.req) && (tab.dockFolded || this.later.has(a.req.id)) && this.ownAsk(tab, a.req));
 	}
 
 	/** "Onboarding": the main agent's conversation `setup`. */
@@ -8183,30 +8488,32 @@ export class Store extends Model {
 	}
 
 	/**
-	 * Which card stands above a conversation's composer: a sign-in's choice first (its flow waits for
-	 * it), else the agent's open questions, else pine's own step in "Onboarding". The one place that
-	 * decides it.
+	 * What stands above a conversation's composer: the inline dock rail when any approval, secret,
+	 * choice, or question is waiting, else pine's own step in "Onboarding".
 	 */
-	cardAbove(tab: Tab): "choice" | "questions" | "setup" | undefined {
-		if (tab.kind !== "chat") return undefined;
-		if (this.openChoice(tab)) return "choice";
-		if (this.shownQuestions(tab)) return "questions";
+	cardAbove(tab: Tab): "dock" | "setup" | undefined {
+		if (this.dockItems(tab).length) return "dock";
 		return this.isSetup(tab) ? "setup" : undefined;
 	}
 
 	/** Go to the conversation a question was asked in: its tab, or the conversation opened, which takes the question over (`rehome`). */
 	async goToAsk(req: Approval): Promise<void> {
 		const own = this.tabs.find((t) => this.ownAsk(t, req) && t.approvals.has(req.id)) ?? this.tabs.find((t) => this.ownAsk(t, req) && req.root !== undefined);
-		if (own) return this.activate(own);
+		if (own) {
+			this.activate(own);
+			this.ask(req.id);
+			return;
+		}
 		const task = req.root !== undefined ? await this.attempt(() => api.taskRecord(req.root!)) : undefined;
 		if (task?.session) await this.openTab(req.agent, task.session);
 	}
 
-	/** Fold a sign-in's choice away: its card goes, and the line in its place (`FoldedCard`) brings it back. */
+	/** Fold a sign-in's choice away: folds the dock rail so a typed message can dismiss it. */
 	putOff(id: string): void {
 		this.later.add(id);
-		this.tabs.find((t) => t.approvals.has(id))?.touch();
-		this.touch();
+		const tab = this.tabs.find((t) => t.approvals.has(id));
+		if (tab) this.foldDock(tab, true);
+		else this.touch();
 	}
 
 	/**
@@ -8222,79 +8529,333 @@ export class Store extends Model {
 		await this.decide(req.id, true, false, { answer: text });
 	}
 
-	/** What the open dialog asks about: the request it is for and, where that one is plain, every plain one its tab holds. */
-	together(): Approval[] {
-		const id = this.asking;
-		const tab = id ? this.tabs.find((t) => t.approvals.has(id)) : undefined;
-		const req = id ? tab?.approvals.get(id)?.req : undefined;
-		if (!tab || !req || isPick(req)) return [];
-		return isPlain(req) ? [...tab.approvals.values()].map((a) => a.req).filter(isPlain) : [req];
-	}
-
-	/**
-	 * Every dialog approval waiting in the same tab as the open dialog, in arrival order (excluding
-	 * sign-in choices, which live in a card above the composer). Lets a single-request dialog show
-	 * how many siblings are queued behind it.
-	 */
-	waitingQueue(): Approval[] {
-		const id = this.asking;
-		const tab = id ? this.tabs.find((t) => t.approvals.has(id)) : undefined;
-		const req = id ? tab?.approvals.get(id)?.req : undefined;
-		if (!tab || !req || isPick(req)) return [];
-		return [...tab.approvals.values()].map((a) => a.req).filter((r) => !isPick(r));
-	}
-
 	/** Answer every request of a list the same way. Only those given: one that came while this was on its way is not among them. */
 	async decideAll(reqs: Approval[], allow: boolean): Promise<void> {
 		await Promise.all(reqs.map((r) => this.decide(r.id, allow, false, undefined, true)));
 	}
 
-	/** The request the dialog is for is gone: the dialog goes on with the others it listed (`listed`, from before), or the next waiting sibling in that tab, or closes. */
-	private askingGone(id: string, listed: Approval[], from?: Tab): void {
-		if (this.asking !== id) return;
-		const nextTab = from ?? this.active;
-		const left = listed.find((r) => r.id !== id && this.tabs.some((t) => t.approvals.has(r.id)))
-			?? (nextTab ? [...nextTab.approvals.values()].map((a) => a.req).find((r) => r.id !== id && !isPick(r) && !this.asked.has(r.id)) : undefined);
-		if (!left) return this.closeAsking();
-		this.asking = left.id;
-		this.asked.add(left.id);
+	// ---- unified Attention notifications & drawer -------------------------------------------------
+
+	openAttention(focus?: string): void {
+		this.attentionOpen = true;
+		if (focus !== undefined) {
+			this.attentionFocus = focus;
+			if (this.attentionFilter !== "all") {
+				const target = this.attentionItems().find((it) => it.key === focus);
+				if (target && !matchesAttentionFilter(target, this.attentionFilter)) this.attentionFilter = "all";
+			}
+		}
+		this.clearAttentionToasts();
 		this.touch();
 	}
 
-	closeAsking(): void {
-		// Everything the dialog listed was put to the owner: none of it opens a dialog again by itself.
-		for (const req of this.together()) this.asked.add(req.id);
-		this.asking = undefined;
-		this.touch();
-		// After what closed this one has run to its end.
-		window.setTimeout(() => this.askNext(), 0);
+	/** Whether a tab is currently drawn on screen (front of the active sheet or any visible split pane). */
+	private isTabVisible(tab: Tab | undefined): boolean {
+		if (!tab) return false;
+		if (this.sheets) return this.active === tab;
+		return dock.groupsOf(this.dock).some((g) => g.front === tab.item);
+	}
+
+	private closeAttentionToast(key: string): void {
+		const entry = this.attentionToasts.get(key);
+		if (!entry) return;
+		this.attentionToasts.delete(key);
+		toast.close(entry.toastId);
+	}
+
+	private closeAttentionToastsForTab(tab: Tab): void {
+		if (tab.kind !== "chat" || !this.attentionToasts.size) return;
+		for (const [key, entry] of [...this.attentionToasts]) {
+			const matchApproval = key.startsWith("a:") && tab.approvals.has(key.slice(2));
+			const matchSession = entry.agent === tab.agent && entry.session === tab.session;
+			if (matchApproval || matchSession) this.closeAttentionToast(key);
+		}
+	}
+
+	private clearAttentionToasts(): void {
+		for (const key of [...this.attentionToasts.keys()]) this.closeAttentionToast(key);
+	}
+
+	/** Jump to the conversation holding a pending approval (opening its tab if needed), falling back to Attention if it has no conversation. */
+	private async reviewAttentionApproval(req: Approval): Promise<void> {
+		const existing = this.tabFor(req);
+		if (existing) {
+			this.activate(existing);
+			this.ask(req.id);
+			return;
+		}
+		const prov = this.attentionProvenance(req.agent, req.session, req);
+		let session = prov.session;
+		if (!session && req.root !== undefined) {
+			const task = await this.attempt(() => api.taskRecord(req.root!));
+			if (task?.session) session = task.session.replace(/~u$/, "");
+		}
+		if (session && this.agent(prov.avatarAgent)) {
+			await this.openAttentionSource(prov.avatarAgent, session);
+			const opened = this.tabFor(req) ?? this.tabs.find((t) => t.kind === "chat" && t.agent === prov.avatarAgent && t.session === session);
+			if (opened) {
+				if (!opened.approvals.has(req.id) && this.allApprovals.has(req.id)) this.takeAsk(opened, req, false);
+				this.ask(req.id);
+				return;
+			}
+		}
+		this.openAttention(`a:${req.id}`);
+	}
+
+	/** Jump to the conversation holding an open questionnaire (opening its tab if needed) and unfold its question card. */
+	private async reviewAttentionQuestion(agent: string, session: string): Promise<void> {
+		const plain = session.replace(/~u$/, "");
+		const existing = this.tabs.find((t) => t.kind === "chat" && t.agent === agent && t.session === plain);
+		if (existing) {
+			this.activate(existing);
+		} else if (this.agent(agent)) {
+			await this.openAttentionSource(agent, plain);
+		} else {
+			this.openAttention();
+			return;
+		}
+		const target = this.tabs.find((t) => t.kind === "chat" && t.agent === agent && t.session === plain);
+		if (target) {
+			target.dockFolded = false;
+			target.folded = undefined;
+			target.dockOpen = "questions";
+			target.touch();
+			this.touch();
+		}
 	}
 
 	/**
-	 * Several requests can be open side by side. Only one dialog fits, so each of the others gets
-	 * its dialog when the one before it is gone. One that was put off is not asked again by itself.
+	 * Pop a transient stock toast when another (non-visible) session triggers a permission, secret/token
+	 * prompt, or sign-in choice. Suppressed when the item's own conversation is already visible on screen
+	 * or when the Attention drawer is open.
 	 */
-	askNext(): void {
-		if (this.asking || this.picker || this.publishing || !this.active) return;
-		// A question is answered from its card above the composer: it opens no dialog.
-		const next = [...this.active.approvals.values()].find((a) => !isPick(a.req) && !this.asked.has(a.req.id));
-		if (!next) return;
-		this.asking = next.req.id;
-		this.asked.add(next.req.id);
+	private toastBackgroundApproval(req: Approval, tab?: Tab): void {
+		if (this.attentionOpen || this.isTabVisible(tab)) return;
+		const key = `a:${req.id}`;
+		this.closeAttentionToast(key);
+		const prov = this.attentionProvenance(req.agent, req.session, req);
+		const agent = cleanText(prov.agent, 40) || "Pine";
+		const kind = approvalKind(req);
+		const n = formatApprovalNotification(req);
+		const title = kind === "token" ? `${agent} · Secret needed` : kind === "choice" ? `${agent} · Choice needed` : n.title;
+		const ctx = prov.sessionTitle && prov.sessionTitle !== "main" ? prov.sessionTitle : prov.folderLabel;
+		const body = cleanText(ctx ? `${ctx} — ${n.body}` : n.body, 140);
+		const type = req.critical ? "error" : kind === "choice" ? "info" : "warning";
+		const toastId = toast.add({
+			title,
+			description: body,
+			type,
+			timeout: 8000,
+			priority: "high",
+			actionProps: {
+				children: "Review",
+				onClick: () => {
+					this.closeAttentionToast(key);
+					void this.reviewAttentionApproval(req);
+				},
+			},
+			onClose: () => {
+				if (this.attentionToasts.get(key)?.toastId === toastId) this.attentionToasts.delete(key);
+			},
+		});
+		this.attentionToasts.set(key, { toastId, agent: prov.avatarAgent, session: prov.session });
+	}
+
+	/**
+	 * Pop a transient stock toast when another (non-visible) session opens a questionnaire.
+	 * Suppressed when the conversation is already visible on screen or when the Attention drawer is open.
+	 */
+	private toastBackgroundQuestion(agent: string, session: string, task: number, q: { header?: string; question?: string }, tab?: Tab): void {
+		if (this.attentionOpen || this.isTabVisible(tab)) return;
+		const key = `q:${agent}:${session}:${task}`;
+		this.closeAttentionToast(key);
+		const prov = this.attentionProvenance(agent, session);
+		const n = formatQuestionNotification(agent, q);
+		const ctx = prov.sessionTitle && prov.sessionTitle !== "main" ? prov.sessionTitle : prov.folderLabel;
+		const body = cleanText(ctx ? `${ctx} — ${n.body}` : n.body, 140);
+		const toastId = toast.add({
+			title: n.title,
+			description: body,
+			type: "info",
+			timeout: 8000,
+			priority: "high",
+			actionProps: {
+				children: "Review",
+				onClick: () => {
+					this.closeAttentionToast(key);
+					void this.reviewAttentionQuestion(agent, session);
+				},
+			},
+			onClose: () => {
+				if (this.attentionToasts.get(key)?.toastId === toastId) this.attentionToasts.delete(key);
+			},
+		});
+		this.attentionToasts.set(key, { toastId, agent: prov.avatarAgent, session: prov.session });
+	}
+
+	closeAttention(): void {
+		if (!this.attentionOpen) return;
+		this.attentionOpen = false;
+		this.attentionFocus = undefined;
 		this.touch();
 	}
 
-	/** Bring what is asked to the owner: an approval's dialog, or a question's card above the composer. */
+	toggleAttention(): void {
+		if (this.attentionOpen) this.closeAttention();
+		else this.openAttention();
+	}
+
+	setAttentionFilter(filter: AttentionFilter): void {
+		if (this.attentionFilter === filter) return;
+		this.attentionFilter = filter;
+		this.touch();
+	}
+
+	/**
+	 * Resolves full provenance (agent, conversation group, folder/worktree branch, session title) for
+	 * an approval or open question, combining daemon-supplied fields with the store's conversation list.
+	 */
+	private attentionProvenance(agent: string, session?: string, req?: Approval): AttentionProvenance {
+		const avatarAgent = req?.of && this.agent(req.of) ? req.of : agent;
+		const plain = session ? session.replace(/~u$/, "") : undefined;
+		const tab =
+			(req ? this.tabFor(req) : undefined) ??
+			(plain ? this.tabs.find((t) => t.kind === "chat" && t.agent === avatarAgent && t.session === plain) : undefined);
+		const conv = plain ? this.convOf(avatarAgent, plain) : undefined;
+		const group = req?.group ?? conv?.group;
+		const folder = req?.folder ?? tab?.worktree?.repo ?? conv?.worktree?.repo ?? tab?.folder ?? conv?.folder;
+		const branch = req?.branch ?? tab?.worktree?.branch ?? conv?.worktree?.branch;
+		const resolvedSession = plain ?? (tab?.kind === "chat" ? tab.session : undefined);
+		let sessionTitle = req?.title ?? (resolvedSession ? this.titleOf(avatarAgent, resolvedSession) : undefined);
+		if (!sessionTitle && conv?.name) sessionTitle = conv.name;
+		if (!sessionTitle && conv?.topic) sessionTitle = short(oneLine(conv.topic), 48);
+		if (sessionTitle === "new conversation" && resolvedSession === "main") sessionTitle = "main";
+		return {
+			agent,
+			avatarAgent,
+			group,
+			folder,
+			folderLabel: folderLabelOf(folder),
+			branch,
+			session: resolvedSession,
+			sessionTitle: sessionTitle || resolvedSession,
+		};
+	}
+
+	/**
+	 * Every waiting item across all agents and conversations: plain permissions, token/secret prompts,
+	 * sign-in choices, and open agent questionnaires (grouped per turn), ordered oldest-first so the
+	 * drawer stays stable while triaging.
+	 */
+	attentionItems(): AttentionItem[] {
+		const out: AttentionItem[] = [];
+		for (const { req, at } of this.allApprovals.values()) {
+			const kind = approvalKind(req);
+			const prov = this.attentionProvenance(req.agent, req.session, req);
+			out.push({
+				...prov,
+				key: `a:${req.id}`,
+				kind,
+				bulkable: kind === "perm",
+				guarded: Boolean(req.critical || req.tainted),
+				created: at,
+				req,
+			});
+		}
+		// Group open questions by (agent, session, task) in original `at` call order.
+		const turns = new Map<string, { agent: string; session: string; task: number; created: number; questions: KeptQuestion[] }>();
+		for (const q of this.allQuestions.values()) {
+			const k = `q:${q.agent}:${q.session}:${q.task}`;
+			let t = turns.get(k);
+			if (!t) {
+				t = { agent: q.agent, session: q.session, task: q.task, created: q.created, questions: [] };
+				turns.set(k, t);
+			}
+			t.questions.push(q);
+			if (q.created < t.created) t.created = q.created;
+		}
+		for (const [key, turn] of turns) {
+			turn.questions.sort((a, b) => a.at - b.at);
+			const prov = this.attentionProvenance(turn.agent, turn.session);
+			out.push({
+				...prov,
+				key,
+				kind: "question",
+				bulkable: false,
+				guarded: false,
+				created: turn.created,
+				turn: { agent: turn.agent, session: turn.session, task: turn.task, questions: turn.questions },
+			});
+		}
+		out.sort((a, b) => a.created - b.created || a.key.localeCompare(b.key));
+		return out;
+	}
+
+	attentionCount(): number {
+		const turns = new Set<string>();
+		for (const q of this.allQuestions.values()) turns.add(`${q.agent}:${q.session}:${q.task}`);
+		return this.allApprovals.size + turns.size;
+	}
+
+	/**
+	 * Bulk-decides a group or selection of plain yes/no approvals. Requests requiring secret inputs or
+	 * sign-in choices are ignored so they can never be accidentally bulk-allowed.
+	 */
+	async decideMany(ids: string[], allow: boolean): Promise<void> {
+		const targets = ids
+			.map((id) => this.allApprovals.get(id)?.req)
+			.filter((r): r is Approval => Boolean(r && isYesNoApproval(r)));
+		if (!targets.length) return;
+		await this.decideAll(targets, allow);
+	}
+
+	/** Answers an open questionnaire turn from the Attention drawer or toast, whether its tab is open or not. */
+	async answerAttentionQuestion(turn: { agent: string; session: string; task: number; questions: KeptQuestion[] }, text: string): Promise<void> {
+		const answer = text.trim();
+		if (!answer) return;
+		const tab = this.tabs.find((t) => t.kind === "chat" && t.agent === turn.agent && t.session === turn.session);
+		if (tab) {
+			await this.answerQuestions(tab, answer);
+			return;
+		}
+		// Closed/background conversation: settle single question via /questions/:id/answer, or multi-question turn via prompt.
+		if (turn.questions.length === 1) {
+			const res = await this.attempt(() => api.answerQuestion(turn.questions[0].id, answer));
+			if (!res) return;
+		} else {
+			const res = await this.attempt(() => api.prompt(turn.agent, answer, turn.session, undefined, "steer", undefined, undefined, !this.remote));
+			if (!res) return;
+		}
+		for (const q of turn.questions) this.allQuestions.delete(q.id);
+		this.closeAttentionToast(`q:${turn.agent}:${turn.session}:${turn.task}`);
+		this.touch();
+		this.badge();
+	}
+
+	/** Cancels open questions (no answer, without waking the agent). */
+	async dismissAttentionQuestion(turn: { agent: string; session: string; task: number; questions: KeptQuestion[] }): Promise<void> {
+		await Promise.all(turn.questions.map((q) => this.attempt(() => api.cancelQuestion(q.id))));
+		for (const q of turn.questions) this.allQuestions.delete(q.id);
+		this.closeAttentionToast(`q:${turn.agent}:${turn.session}:${turn.task}`);
+		this.touch();
+		this.badge();
+	}
+
+	/** Jumps straight to the source conversation of an Attention item. */
+	async openAttentionSource(agent: string, session?: string): Promise<void> {
+		if (!this.agent(agent)) return;
+		await this.openTab(agent, session || "main");
+	}
+
+	/** Bring a waiting approval or choice into view inside its tab's inline composer rail. */
 	ask(id: string): void {
 		const tab = this.tabs.find((t) => t.approvals.has(id));
-		const item = tab?.approvals.get(id);
-		if (tab && item && isPick(item.req)) {
-			this.later.delete(id);
-			tab.touch();
-			return this.touch();
-		}
-		this.asking = id;
-		this.asked.add(id);
+		if (!tab) return;
+		this.later.delete(id);
+		tab.dockFolded = false;
+		tab.folded = undefined;
+		tab.dockOpen = id;
+		tab.touch();
 		this.touch();
 	}
 
@@ -8304,21 +8865,30 @@ export class Store extends Model {
 		const pending = await api.approvals().catch(() => undefined);
 		if (!pending || epoch !== this.loadEpoch) return;
 		const open = new Set(pending.map((p) => p.id));
-		const listed = this.together();
-		const was = this.asking;
-		const from = was ? this.tabs.find((t) => t.approvals.has(was)) : undefined;
 		for (const tab of this.tabs) {
+			let changed = false;
 			for (const [id, item] of tab.approvals) {
 				if (open.has(id)) continue;
 				item.state = "gone";
 				item.v++;
 				tab.approvals.delete(id);
-				this.asked.delete(id);
+				this.later.delete(id);
+				if (tab.dockOpen === id) tab.dockOpen = undefined;
+				changed = true;
+			}
+			if (changed) {
+				this.reconcileDock(tab);
 				tab.touch();
 			}
 		}
-		if (was && !open.has(was)) this.askingGone(was, listed, from);
+		for (const id of [...this.allApprovals.keys()]) {
+			if (!open.has(id)) {
+				this.allApprovals.delete(id);
+				this.closeAttentionToast(`a:${id}`);
+			}
+		}
 		if (includeNew) await this.pending(pending);
+		else await this.refreshOpenQuestions();
 		this.touch();
 		this.badge();
 	}
@@ -8465,10 +9035,23 @@ export class Store extends Model {
 			if (owner) {
 				this.activate(owner);
 				this.ask(id);
+			} else {
+				this.openAttention(`a:${id}`);
 			}
 			return;
 		}
-		if (name.startsWith("focus:")) return this.activate(this.tabs.find((t) => t.key === name.slice(6)));
+		if (name.startsWith("attention:")) {
+			this.openAttention(name.slice(10));
+			return;
+		}
+		if (name.startsWith("focus:")) {
+			const target = this.tabs.find((t) => t.key === name.slice(6));
+			if (target) {
+				this.activate(target);
+				if (target.dockFolded && this.dockItems(target).length) this.foldDock(target, false);
+			}
+			return;
+		}
 		if (name.startsWith("tab-")) return this.activate(this.siblings(this.active)[Number(name.slice(4)) - 1]);
 		if (name.startsWith("code-")) {
 			this.setCodeView(name.slice(5) as CodeView);
@@ -8507,6 +9090,8 @@ export class Store extends Model {
 				return this.toggle("view");
 			case "events":
 				return this.openEvents();
+			case "attention":
+				return this.toggleAttention();
 			case "manual":
 				return this.openManual();
 			case "files":
@@ -8598,7 +9183,15 @@ export class Store extends Model {
 	// ---- the daemon's live events ------------------------------------------------------------------
 
 	private tabFor(p: any): Tab | undefined {
-		return p?.root !== undefined ? this.tabs.find((t) => t.kind === "chat" && t.roots.has(p.root)) : undefined;
+		if (p?.root !== undefined) {
+			const byRoot = this.tabs.find((t) => t.kind === "chat" && t.roots.has(p.root));
+			if (byRoot) return byRoot;
+		}
+		if (typeof p?.agent === "string" && typeof p?.session === "string") {
+			const plain = p.session.replace(/~u$/, "");
+			return this.tabs.find((t) => t.kind === "chat" && t.agent === p.agent && t.session === plain);
+		}
+		return undefined;
 	}
 
 	private dirty = new Set<Model>();
@@ -8687,13 +9280,26 @@ export class Store extends Model {
 
 		if (ns === "approval") {
 			if (e.topic === "approval/requested") {
-				const tab = this.tabFor(p) ?? this.tabs.find((t) => t.kind === "chat" && t.agent === p.agent) ?? this.active;
-				// With no tab open, one is opened for it: what is asked is never left without a place to be answered.
-				if (!tab) return void this.holderFor(p).then((to) => to && this.takeAsk(to, p, true));
-				this.takeAsk(tab, p, true);
+				const isNew = !this.allApprovals.has(p.id);
+				this.allApprovals.set(p.id, { req: p, at: e.ts ?? Date.now() });
+				this.dirty.add(this);
+				const tab = this.tabFor(p);
+				if (tab) {
+					this.takeAsk(tab, p, true);
+				} else {
+					// Background / closed conversation: stays in Attention instead of hijacking an unrelated tab.
+					if (!this.focused && this.agent(p.of ?? p.agent)?.notify !== false) {
+						const ctx = p.title || (p.session && p.session !== "main" ? p.session : undefined);
+						const n = formatApprovalNotification(p, ctx ? short(oneLine(ctx), 48) : undefined);
+						void bridge.notify(n.title, n.body, `approval:${p.id}`, { groupId: `approval:${p.id}`, ...n.options });
+					}
+					this.badge();
+				}
+				if (isNew) this.toastBackgroundApproval(p, tab);
 			} else if (e.topic === "approval/decided") {
-				const listed = this.together();
-				const from = this.tabs.find((t) => t.approvals.has(p.id));
+				this.allApprovals.delete(p.id);
+				this.closeAttentionToast(`a:${p.id}`);
+				if (this.attentionFocus === `a:${p.id}`) this.attentionFocus = undefined;
 				for (const tab of this.tabs) {
 					const item = tab.approvals.get(p.id);
 					if (!item) continue;
@@ -8702,24 +9308,65 @@ export class Store extends Model {
 					item.always = p.always === true;
 					item.v++;
 					tab.approvals.delete(p.id);
+					if (tab.dockOpen === p.id) tab.dockOpen = undefined;
+					this.reconcileDock(tab);
 					this.dirty.add(tab);
 				}
-				this.asked.delete(p.id);
 				this.later.delete(p.id);
-				this.askingGone(p.id, listed, from);
 				this.dirty.add(this);
 				this.badge();
 			}
 			return;
 		}
 		if (e.topic === "question/asked") {
-			// Said once for a turn's questions, in pine's words: what they ask is shown in the conversation.
+			const isNew = typeof p.id === "number" ? !this.allQuestions.has(p.id) : true;
+			if (typeof p.id === "number" && typeof p.agent === "string" && typeof p.session === "string" && typeof p.task === "number" && typeof p.question === "string") {
+				this.allQuestions.set(p.id, {
+					id: p.id,
+					agent: p.agent,
+					session: p.session,
+					task: p.task,
+					at: typeof p.at === "number" ? p.at : 0,
+					question: p.question,
+					...(typeof p.header === "string" ? { header: p.header } : {}),
+					...(Array.isArray(p.options) ? { options: p.options } : {}),
+					...(p.multiSelect ? { multiSelect: true } : {}),
+					state: "open",
+					created: e.ts ?? Date.now(),
+				});
+				this.dirty.add(this);
+			}
+			// Said once for a turn's questions, in pine's words: what they ask is shown in the conversation or Attention.
 			if (p.at !== 0) return;
-			const tab = this.tabs.find((t) => t.kind === "chat" && t.agent === p.agent && t.session === p.session) ?? this.tabs.find((t) => t.kind === "chat" && t.agent === p.agent) ?? this.active;
-			if (!tab) return;
-			const n = formatQuestionNotification(String(p.agent), { header: typeof p.header === "string" ? p.header : undefined, question: typeof p.question === "string" ? p.question : undefined }, this.notificationContext(tab));
-			this.attention(n.title, n.body, tab, n.options, String(p.agent));
-			this.dirty.add(tab);
+			const tab = this.tabs.find((t) => t.kind === "chat" && t.agent === p.agent && t.session === p.session);
+			const qText = { header: typeof p.header === "string" ? p.header : undefined, question: typeof p.question === "string" ? p.question : undefined };
+			if (tab) {
+				const n = formatQuestionNotification(String(p.agent), qText, this.notificationContext(tab));
+				this.attention(n.title, n.body, tab, n.options, String(p.agent));
+				this.dirty.add(tab);
+			} else {
+				if (!this.focused && this.agent(String(p.agent))?.notify !== false) {
+					const ctx = p.session && p.session !== "main" ? this.titleOf(String(p.agent), String(p.session)) : undefined;
+					const n = formatQuestionNotification(String(p.agent), qText, ctx ? short(oneLine(ctx), 48) : undefined);
+					void bridge.notify(n.title, n.body, `attention:q:${p.agent}:${p.session}:${p.task}`, n.options);
+				}
+				this.badge();
+			}
+			if (isNew && typeof p.agent === "string" && typeof p.session === "string" && typeof p.task === "number") {
+				this.toastBackgroundQuestion(p.agent, p.session, p.task, qText, tab);
+			}
+			return;
+		}
+		if (e.topic === "question/answered" || e.topic === "question/cancelled") {
+			if (typeof p.id === "number") {
+				const had = this.allQuestions.get(p.id);
+				this.allQuestions.delete(p.id);
+				if (had) {
+					const still = [...this.allQuestions.values()].some((q) => q.agent === had.agent && q.session === had.session && q.task === had.task);
+					if (!still) this.closeAttentionToast(`q:${had.agent}:${had.session}:${had.task}`);
+				}
+				this.dirty.add(this);
+			}
 			return;
 		}
 		if (e.topic === "pine/conversation") return void (WORK.touch(), this.followed(p));
@@ -8884,21 +9531,7 @@ export class Store extends Model {
 
 		// Which conversations are at work or waiting for a model slot, also those no tab shows: the side bar says so beside each agent.
 		if (kind === "queued" && typeof p.agent === "string" && typeof p.session === "string" && typeof p.task === "number") {
-			const q: QueuedTask = {
-				task: p.task,
-				agent: p.agent,
-				session: p.session,
-				kind: String(p.kind ?? "prompt"),
-				position: Number(p.position) || 1,
-				waiting: Number(p.waiting) || 1,
-				active: Number(p.active) || 0,
-				max: Number(p.max) || 1,
-				...(typeof p.model === "string" ? { model: p.model } : {}),
-				since: typeof p.since === "number" ? p.since : e.ts || Date.now(),
-				...(typeof p.parent === "number" ? { parent: p.parent } : {}),
-				...(typeof p.label === "string" ? { label: p.label } : {}),
-				...(p.origin?.agent && p.origin?.session ? { origin: { agent: p.origin.agent, session: p.origin.session } } : {}),
-			};
+			const q = queuedTask(p, e.ts);
 			if (isConversationTurn(p)) {
 				const key = `${p.agent}:${p.session}`;
 				if (!this.queued.has(key)) this.queued.set(key, new Map());
@@ -8918,20 +9551,20 @@ export class Store extends Model {
 		if (isConversationTurn(p) && typeof p.agent === "string" && typeof p.session === "string" && typeof p.task === "number") {
 			const key = `${p.agent}:${p.session}`;
 			if (kind === "started") {
-				if (this.conversationPreviews.delete(key)) PREVIEWS.touch();
+				this.invalidatePreview(p.agent, p.session);
 				if (!this.busy.has(key)) this.busy.set(key, new Set());
 				this.busy.get(key)!.add(p.task);
 				if (!this.busySince.has(key)) this.busySince.set(key, typeof p.started === "number" ? p.started : e.ts || Date.now());
 				this.ended.delete(key);
 				if (p.kind === "prompt" && !p.compact && !this.titles.has(key)) {
-					const conv = this.conversations.get(p.agent)?.find((c) => c.session === p.session);
+					const conv = this.convOf(p.agent, p.session);
 					const rawText = typeof p.body === "string" && p.body.trim() ? p.body : typeof p.prompt === "string" ? p.prompt : "";
 					const clean = oneLine(stripReferencesNote(rawText).replace(/\n\n\[(?:your owner points at|files attached by your owner,)[\s\S]*$/m, "").trim());
 					if (clean && !conv?.topic) this.titles.set(key, short(clean, 48));
 				}
 				this.dirty.add(this);
 			} else if (kind === "done" || kind === "failed") {
-				if (this.conversationPreviews.delete(key)) PREVIEWS.touch();
+				this.invalidatePreview(p.agent, p.session);
 				for (const [bKey, tasks] of this.busy) {
 					tasks.delete(p.task);
 					if (!tasks.size) {
@@ -8985,21 +9618,7 @@ export class Store extends Model {
 	/** What happened in a turn of a conversation, for the tab(s) that show it. */
 	private turnEvent(kind: string, p: any, e: PineEvent, allow: (t: Tab) => boolean = () => true): void {
 		if (kind === "queued" && isConversationTurn(p) && typeof p.task === "number") {
-			const q: QueuedTask = {
-				task: p.task,
-				agent: String(p.agent ?? ""),
-				session: String(p.session ?? ""),
-				kind: String(p.kind ?? "prompt"),
-				position: Number(p.position) || 1,
-				waiting: Number(p.waiting) || 1,
-				active: Number(p.active) || 0,
-				max: Number(p.max) || 1,
-				...(typeof p.model === "string" ? { model: p.model } : {}),
-				since: typeof p.since === "number" ? p.since : e.ts || Date.now(),
-				...(typeof p.parent === "number" ? { parent: p.parent } : {}),
-				...(typeof p.label === "string" ? { label: p.label } : {}),
-				...(p.origin?.agent && p.origin?.session ? { origin: { agent: p.origin.agent, session: p.origin.session } } : {}),
-			};
+			const q = queuedTask(p, e.ts);
 			for (const tab of this.tabs) {
 				if (tab.kind !== "chat" || tab.agent !== q.agent || tab.session !== q.session || !allow(tab)) continue;
 				if (tab.running.has(q.task)) continue;
@@ -9037,8 +9656,7 @@ export class Store extends Model {
 			let changed = false;
 			for (const tab of this.tabs) {
 				if (tab.kind !== "chat" || tab.agent !== p.agent || tab.session !== p.session) continue;
-				const had = tab.roots.has(task);
-				if (this.dropWaiting(tab, task).item || had) {
+				if (this.dropWaiting(tab, task)) {
 					this.dirty.add(tab);
 					this.dirty.add(this);
 					changed = true;
@@ -9189,10 +9807,16 @@ export class Store extends Model {
 		} else if (p.change === "close") {
 			for (const t of showing) this.closeTab(t);
 		} else if (p.change === "rename" && typeof p.to === "string") {
+			if (this.conversationPreviews.delete(`${agent}:${session}`)) PREVIEWS.touch();
 			for (const t of showing) ((t.session = p.to), t.touch());
 			if (showing.length) this.saveTabs();
 			const tasks = this.busy.get(`${agent}:${session}`);
 			if (tasks) this.busy.delete(`${agent}:${session}`), this.busy.set(`${agent}:${p.to}`, new Set([...(this.busy.get(`${agent}:${p.to}`) ?? []), ...tasks]));
+			const since = this.busySince.get(`${agent}:${session}`);
+			if (since !== undefined) {
+				this.busySince.delete(`${agent}:${session}`);
+				this.busySince.set(`${agent}:${p.to}`, since);
+			}
 			const queued = this.queued.get(`${agent}:${session}`);
 			if (queued) {
 				this.queued.delete(`${agent}:${session}`);
@@ -9415,6 +10039,8 @@ export class Store extends Model {
 
 	/** One live event of a task in a tab. `depth` is counted from what the tab shows: 0 is its own task. */
 	private live(tab: Tab, kind: string, p: any, depth: number, opts?: { replay?: boolean; ts?: number }): void {
+		// Child prose is visible only in its own tab. Don't invalidate the parent on every token.
+		if (depth > 0 && (kind === "delta" || kind === "thinking" || kind === "message" || kind === "todos")) return;
 		const replay = opts?.replay === true;
 		const at = opts?.ts ?? Date.now();
 		// Fast path: steady-state streaming text deltas only touch `tab.streamModel` (frame-coalesced) so only the single active row re-renders.
@@ -9471,7 +10097,6 @@ export class Store extends Model {
 				break;
 			}
 			case "thinking": {
-				if (depth > 0) break; // a child's thoughts stay with the child, like its prose
 				if (p.phase === "end") {
 					tab.thinking = false;
 					this.endThought(tab, p.task, p.ms, at);
@@ -9491,11 +10116,9 @@ export class Store extends Model {
 				break;
 			}
 			case "todos":
-				if (depth > 0) break;
 				this.showSteps(tab, p.task, Array.isArray(p.items) ? p.items : [], at);
 				break;
 			case "delta": {
-				if (depth > 0) break; // a child's prose stays with the child; its answer reaches the parent as a tool result
 				tab.thinking = false;
 				this.endThought(tab, p.task, undefined, at);
 				let item = tab.answers.get(p.task);
@@ -9509,7 +10132,6 @@ export class Store extends Model {
 				break;
 			}
 			case "message": {
-				if (depth > 0) break;
 				this.endThought(tab, p.task, undefined, at);
 				const item = tab.answers.get(p.task);
 				if (item) {
@@ -9620,7 +10242,16 @@ export class Store extends Model {
 			case "failed": {
 				if (depth > 0) {
 					const child = tab.children.get(p.task);
-					if (child) child.running = false;
+					if (child) {
+						child.running = false;
+						child.calls.clear();
+						// AgentView shows the last eight. Older completed rows already live in the transcript.
+						let older = tab.children.size - 8;
+						for (const [id, entry] of tab.children) {
+							if (older-- <= 0) break;
+							if (!entry.running) tab.children.delete(id);
+						}
+					}
 					const n = p.stats?.tools?.length ?? child?.part?.tools ?? 0;
 					const what = childKind(p.kind ?? child?.kind ?? "task");
 					const how = p.status === "done" ? `answered (${took(p.stats?.ms ?? 0)}${n ? `, ${plural(n, "tool call")}` : ""})` : `${p.status}${p.error ? `: ${p.error}` : ""}`;

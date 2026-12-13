@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { type AgentConfig, agentDesignsDir, agentSkillsDir, conversationsDir, globalSkillsDir, type Level, mainAgentId, PINE_ROOT, type PineConfig, sharedFiles, unsandboxed, WORKSPACE_FILES } from "./config.ts";
 import type { DenialTools } from "./access.ts";
+import { globMatch, type PersistOffer } from "./permissions.ts";
 import { bwrapArgs, Guard, helperArgs, jailed, type Protected, protectedNow, SESSIONS } from "./sandbox-linux.ts";
 import type { Bus } from "./store.ts";
 import { type Logger, truncate } from "./util.ts";
@@ -40,7 +41,7 @@ export const isInside = (root: string, p: string) => {
 };
 
 /** Files that steer an agent or the daemon. A run that has seen outside content must not change them. */
-const INSTRUCTION_FILES = ["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "SYSTEM.md"];
+export const INSTRUCTION_FILES = ["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "SYSTEM.md"];
 const INSTRUCTION_DIRS = [".pi", ".agents", ".claude/skills", ".git/hooks"];
 
 export interface Roots {
@@ -162,18 +163,19 @@ export function received(cfg: PineConfig, roots: Roots, dirs: string[]): string[
  * How far a call reaches.
  * normal:     the agent's own folders, inside the sandbox ("safe" and "manual").
  * restricted: the same, and its instruction files are read-only (the run has handled outside content).
- * open:       no sandbox: the whole user account ("auto" and "bypass", in a conversation of the
- *             owner's). pine's home and pine's own code stay closed, by the checks in this file
- *             and in actions.ts, not by the operating system.
+ * open:       no sandbox: the whole user account ("auto", in a conversation of the owner's).
+ *             pine's home and pine's own code stay closed, by the checks in this file and in
+ *             actions.ts, not by the operating system.
  * open-restricted: the same reach, in a conversation that has read outside content. Writing
  *             agent instruction files or git hooks and configuration asks the owner through the gate.
+ * bypass:     no sandbox and no path restrictions ("bypass", in an owner conversation).
  */
-export type SandboxVariant = "normal" | "restricted" | "open" | "open-restricted";
-export const isOpen = (v: SandboxVariant | boolean): v is "open" | "open-restricted" => v === "open" || v === "open-restricted";
+export type SandboxVariant = "normal" | "restricted" | "open" | "open-restricted" | "bypass";
+export const isOpen = (v: SandboxVariant | boolean): v is "open" | "open-restricted" | "bypass" => v === "open" || v === "open-restricted" || v === "bypass";
 /** The two variants a sandbox is made for. `true` is "restricted", `false` "normal". */
 export type Boxed = "normal" | "restricted" | boolean;
 
-/** pine's own program files. Never writable by an agent, in any mode. */
+/** pine's own program files. Never writable by an agent outside bypass mode. */
 const PINE_CODE = realish(PINE_ROOT);
 
 /** Why a file tool may not touch `target`, or undefined when it may. */
@@ -196,6 +198,7 @@ export const BETWEEN_AGENTS =
 	'Agents never open each other\'s files. To get files from that agent, hand it a task with delegate that says which files you need: it gives you copies with give_files, and the answer says where they are. To give it files of yours, name them in "files" of delegate.';
 
 export function checkPath(roots: Roots, kind: "read" | "write", given: string, cwd: string, variant: SandboxVariant | boolean): string | undefined {
+	if (variant === "bypass") return undefined;
 	const target = tilde(given);
 	const p = realish(path.isAbsolute(target) ? target : path.join(cwd, target));
 	// The file tools take a relative path from where they start (`roots.cwd`), whatever `cwd` says.
@@ -733,7 +736,7 @@ export function findTools(): Promise<void> {
 	toolsFound ??= new Promise((resolve) => {
 		const find = (tool: string, then: () => void) => {
 			try {
-				execFile("/usr/bin/xcrun", ["--find", tool], { timeout: 20_000 }, () => then()).on("error", () => then());
+				execFile("/usr/bin/xcrun", ["--find", tool], { timeout: 20_000 }, then);
 			} catch {
 				then();
 			}
@@ -745,7 +748,7 @@ export function findTools(): Promise<void> {
 					resolve();
 					find("python3", () => find("make", () => find("cc", () => {})));
 				});
-			}).on("error", () => resolve());
+			});
 		} catch {
 			resolve();
 		}
@@ -820,10 +823,7 @@ export function shellEnv(agent: AgentConfig, roots: Roots, sessionEnv: NodeJS.Pr
 
 export const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
-/** Glob with `*` only, anchored. */
-export function globMatch(pattern: string, value: string): boolean {
-	return new RegExp(`^${pattern.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[\\s\\S]*")}$`).test(value);
-}
+export { globMatch };
 
 /** "tool" or "tool:argument-glob". The argument is the command, topic, agent or path the call is about. */
 export function matchesToolPattern(patterns: readonly string[], tool: string, subject: string): boolean {
@@ -993,6 +993,12 @@ export interface ApprovalRequest {
 	task: number;
 	/** The task at the top of the delegation tree this request belongs to. */
 	root?: number;
+	/** Provenance resolved by the daemon from the owning conversation (so multi-agent UIs can show and group requests). */
+	session?: string;
+	group?: string;
+	folder?: string;
+	branch?: string;
+	title?: string;
 	tool: string;
 	summary: string;
 	/** Structured breakdown of `summary` for readable dialogs, cards, TUI, and notifications. */
@@ -1002,6 +1008,8 @@ export interface ApprovalRequest {
 	expires: number;
 	/** What "always" would cover for the rest of the conversation, e.g. "all home-link tools". Absent: the question is asked every time. */
 	remember?: string;
+	/** A persistent rule that "Always allow" saves to config so this never asks again across conversations or restarts. */
+	persist?: PersistOffer;
 	/** What a plain yes already covers, when that is more than this one call ("this conversation"): the dialog then says so, and not "once". */
 	holds?: string;
 	/**
@@ -1030,9 +1038,14 @@ export interface ApprovalDecision {
 	by: string;
 	/** Allowed, and not to be asked again in this conversation. */
 	always?: boolean;
+	/** Allowed, and saved as a persistent allow rule across all conversations and restarts. */
+	persist?: boolean;
 	/** What the owner typed for the request's `inputs`. Never published as an event. */
 	values?: Record<string, string>;
 }
+
+/** Provenance fields attached to an approval request from its owning conversation. */
+export type ApprovalContext = Partial<Pick<ApprovalRequest, "session" | "group" | "folder" | "branch" | "title">>;
 
 /** Human-in-the-loop gate. Requests are events; anything that can reach the owner may answer them. */
 export class Approvals {
@@ -1040,6 +1053,7 @@ export class Approvals {
 	private log: Logger;
 	private timeoutMs: number;
 	private open = new Map<string, { req: ApprovalRequest; resolve: (r: ApprovalDecision) => void; timer: NodeJS.Timeout; refresh: () => void }>();
+	private contextFor?: (req: ApprovalRequest) => ApprovalContext | undefined;
 
 	constructor(bus: Bus, log: Logger, timeoutMs: number) {
 		this.bus = bus;
@@ -1047,23 +1061,47 @@ export class Approvals {
 		this.timeoutMs = timeoutMs;
 	}
 
+	/** Supplies conversation provenance (session, group, folder, branch, title) for every incoming request. */
+	setContext(fn: (req: ApprovalRequest) => ApprovalContext | undefined): void {
+		this.contextFor = fn;
+	}
+
 	/**
 	 * Puts a request to the owner. It counts as no after the approval timeout, which protects an
 	 * action nobody looked at.
 	 */
 	request(r: Omit<ApprovalRequest, "id" | "expires">, signal?: AbortSignal): Promise<ApprovalDecision> {
-		const details = clipDetails(r.details);
-		const req: ApprovalRequest = { ...r, summary: truncate(r.summary, 1500), ...(details ? { details } : {}), id: crypto.randomBytes(4).toString("hex"), expires: Date.now() + this.timeoutMs };
-		return new Promise((resolve) => {
-			const finish = (allow: boolean, by: string, always = false, values?: Record<string, string>) => {
-				const entry = this.open.get(req.id);
-				if (!entry) return;
+		if (signal?.aborted) return Promise.resolve({ allow: false, by: "aborted", always: false });
+		let id: string;
+		do id = crypto.randomBytes(4).toString("hex"); while (this.open.has(id));
+		const req: ApprovalRequest = { ...r, summary: truncate(r.summary, 1500), details: clipDetails(r.details), id, expires: Date.now() + this.timeoutMs };
+		const ctx = this.contextFor?.(req);
+		if (ctx) {
+			if (ctx.session && !req.session) req.session = ctx.session;
+			if (ctx.group && !req.group) req.group = ctx.group;
+			if (ctx.folder && !req.folder) req.folder = ctx.folder;
+			if (ctx.branch && !req.branch) req.branch = ctx.branch;
+			if (ctx.title && !req.title) req.title = ctx.title;
+		}
+		return new Promise((resolve, reject) => {
+			const onAbort = () => finish(false, "aborted");
+			const close = () => {
 				clearTimeout(entry.timer);
-				this.open.delete(req.id);
-				const remembered = allow && always && req.remember !== undefined;
+				signal?.removeEventListener("abort", onAbort);
+				this.open.delete(id);
+			};
+			const finish = (allow: boolean, by: string, always = false, values?: Record<string, string>, persist = false) => {
+				if (this.open.get(id) !== entry) return;
+				close();
+				const persisted = allow && persist && req.persist !== undefined;
+				const remembered = allow && (always || persisted) && req.remember !== undefined;
 				// What the owner typed goes to whoever asked, and nowhere else: not into this event.
-				this.bus.publish("approval/decided", { id: req.id, allow, by, agent: req.agent, tool: req.tool, always: remembered || undefined, remember: remembered ? req.remember : undefined }, { source: "approvals" });
-				resolve({ allow, by, always: remembered, values: allow ? values : undefined });
+				try {
+					this.bus.publish("approval/decided", { id, allow, by, agent: req.agent, tool: req.tool, always: remembered || undefined, remember: remembered ? req.remember : undefined, persist: persisted ? req.persist : undefined }, { source: "approvals" });
+					resolve({ allow, by, always: remembered, ...(persisted ? { persist: true } : {}), values: allow ? values : undefined });
+				} catch (error) {
+					reject(error);
+				}
 			};
 			const arm = () => {
 				const timer = setTimeout(() => finish(false, "timeout"), this.timeoutMs);
@@ -1072,7 +1110,7 @@ export class Approvals {
 			};
 			const entry = {
 				req,
-				resolve: ({ allow, by, always, values }: ApprovalDecision) => finish(allow, by, always, values),
+				resolve: ({ allow, by, always, values, persist }: ApprovalDecision) => finish(allow, by, always, values, persist),
 				timer: arm(),
 				refresh: () => {
 					clearTimeout(entry.timer);
@@ -1080,10 +1118,15 @@ export class Approvals {
 					entry.timer = arm();
 				},
 			};
-			this.open.set(req.id, entry);
-			signal?.addEventListener("abort", () => finish(false, "aborted"), { once: true });
-			this.log.info(`approval ${req.id} requested: ${req.agent} wants ${req.tool} (${req.why})`);
-			this.bus.publish("approval/requested", req, { source: "approvals" });
+			this.open.set(id, entry);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				this.log.info(`approval ${id} requested: ${req.agent} wants ${req.tool} (${req.why})`);
+				this.bus.publish("approval/requested", req, { source: "approvals" });
+			} catch (error) {
+				close();
+				reject(error);
+			}
 		});
 	}
 
@@ -1093,13 +1136,13 @@ export class Approvals {
 	}
 
 	/** Returns false when the id is unknown or already answered, or when a yes lacks what the request asks the owner to type. */
-	decide(id: string, allow: boolean, by: string, always = false, values?: Record<string, string>): boolean {
+	decide(id: string, allow: boolean, by: string, always = false, values?: Record<string, string>, persist = false): boolean {
 		const entry = this.open.get(id);
 		if (!entry) return false;
 		if (allow && this.missing(id, values).length) return false;
 		const wanted = new Set((entry.req.inputs ?? []).map((i) => i.name));
 		const req = entry.req;
-		entry.resolve({ allow, by, always, values: values ? Object.fromEntries(Object.entries(values).filter(([k]) => wanted.has(k)).map(([k, v]) => [k, String(v).trim()])) : undefined });
+		entry.resolve({ allow, by, always, persist, values: values ? Object.fromEntries(Object.entries(values).filter(([k]) => wanted.has(k)).map(([k, v]) => [k, String(v).trim()])) : undefined });
 		// Answering one request gives the owner a fresh window for sibling requests queued behind it
 		// (for instance while filling in a secret-input modal).
 		if (by !== "timeout" && by !== "aborted" && by !== "shutdown") {
@@ -1187,10 +1230,8 @@ export function audit(cfg: PineConfig): string[] {
 		const tools = a.tools ?? ["read", "bash", "edit", "write"];
 		const level = levelOf(a);
 		if (level !== a.level) out.push(`agent ${a.id}: works in auto mode, with your rights and no sandbox, because this machine has no sandbox and nobody chose a mode for the agent. Set the agent's mode to say what you want`);
-		if (!unsandboxed(level) && a.sandbox.network && tools.includes("bash")) out.push(`agent ${a.id}: shell has network access; a prompt injection could send workspace files anywhere (the shell is not asked about after outside content; turn network off or use manual mode to see each command)`);
-		if (level === "bypass") out.push(`agent ${a.id}: bypass mode. It never asks, and the agent's shell reaches your whole account and the network${cfg.security.bypassWhenTainted ? ", even after it has read outside content (security.bypassWhenTainted)" : " (it asks again once a session has read outside content)"}`);
-		// The main agent works in auto mode unless told otherwise; that is how pine comes, and not a note. Another agent does by somebody's choice.
-		if (level === "auto" && a.level === "auto" && a.id !== mainAgentId(cfg) && tools.includes("bash")) out.push(`agent ${a.id}: auto mode. The agent's shell and file tools reach your whole account and the network in your own conversations, without a sandbox; what is critical is checked, and after outside content what reaches out, sends or changes the agent's memory`);
+		if (!unsandboxed(level) && a.sandbox.network && tools.includes("bash")) out.push(`agent ${a.id}: shell has network access; turn network off or use manual mode if this agent handles untrusted data`);
+		if (level === "bypass") out.push(`agent ${a.id}: bypass mode. It never asks, and the agent's shell reaches your whole account and the network`);
 		if (a.trustWorkspace) out.push(`agent ${a.id}: trustWorkspace is on; code in ${path.join(a.workspace, ".pi", "extensions")} runs inside the daemon`);
 		if (isInside(realish(a.workspace), realish(cfg.home))) out.push(`agent ${a.id}: the workspace contains pine's home directory`);
 		if (a.untrusted && a.untrusted.tools.some((t) => ["bash", "write", "edit"].includes(t))) out.push(`agent ${a.id}: runs triggered by untrusted events may use ${a.untrusted.tools.filter((t) => ["bash", "write", "edit"].includes(t)).join(", ")}`);

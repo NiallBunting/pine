@@ -28,7 +28,7 @@ export const ALLOWED_RELEASE_MEDIA_HOSTS = new Set([
 ]);
 
 const RELEASE_CACHE_TTL_MS = 30 * 60 * 1000;
-const RELEASE_CACHE_VERSION = 3;
+const RELEASE_CACHE_VERSION = 4;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_CACHED_MEDIA_FILES = 96;
 const MAX_RELEASES = 15;
@@ -100,7 +100,7 @@ function cleanHighlightLabel(raw: string): { title: string; description?: string
 }
 
 function extractHighlights(body: string, releaseUrl: string): ReleaseHighlight[] {
-	const scope = /^###\s+Visual highlights\b[\s\S]*?(?=^##\s|\Z)/im.exec(body)?.[0] ?? body;
+	const scope = /^###\s+Visual highlights\b[\s\S]*?(?=^##\s|(?![\s\S]))/im.exec(body)?.[0] ?? body;
 	const out: ReleaseHighlight[] = [];
 	const seen = new Set<string>();
 	for (const [, aAttrs = "", imgAttrs = ""] of scope.matchAll(/<a\b([^>]*)>\s*<img\b([^>]*?)\/?\s*>\s*<\/a>/gi)) {
@@ -210,7 +210,10 @@ async function resolveGistVideo(imageUrl: string): Promise<string | undefined> {
 				headers: { accept: "application/vnd.github+json", "user-agent": "Pine" },
 				signal: AbortSignal.timeout(5_000),
 			});
-			if (!res.ok) return undefined;
+			if (!res.ok) {
+				await res.body?.cancel().catch(() => {});
+				return undefined;
+			}
 			const data = (await res.json()) as { files?: Record<string, { filename?: string; raw_url?: string }> };
 			for (const f of Object.values(data.files ?? {})) {
 				if (typeof f?.filename === "string" && /\.(?:mp4|webm)$/i.test(f.filename) && isAllowedReleaseMediaUrl(f.raw_url)) {
@@ -265,7 +268,10 @@ export async function recentReleases(home: string, opts: { fresh?: boolean; apiU
 					headers: { accept: "application/vnd.github+json", "user-agent": "Pine" },
 					signal: AbortSignal.timeout(10_000),
 				});
-				if (!res.ok) break;
+				if (!res.ok) {
+					await res.body?.cancel().catch(() => {});
+					break;
+				}
 				const raw = await res.json();
 				if (!Array.isArray(raw) || !raw.length) break;
 				for (const item of parseReleases(raw, MAX_RELEASES)) {
@@ -284,16 +290,22 @@ export async function recentReleases(home: string, opts: { fresh?: boolean; apiU
 			for (const rel of collected) {
 				const prev = prevByTag.get(rel.tag);
 				if (prev) {
+					const prevImages = new Set(prev.highlights.map((h) => h.imageUrl));
 					const videoByImage = new Map(prev.highlights.filter((h) => h.videoUrl).map((h) => [h.imageUrl, h.videoUrl!]));
 					for (const h of rel.highlights) {
 						const v = videoByImage.get(h.imageUrl);
 						if (v) h.videoUrl = v;
 					}
-					if (prevEnriched.has(rel.tag)) nextEnriched.add(rel.tag);
+					// Keep enriched only when highlights were already present and no new enrichable highlight appeared
+					// (e.g. visual highlights edited into a release body after initial publish).
+					const enrichable = rel.highlights.slice(0, MAX_VIDEO_ENRICH);
+					if (prevEnriched.has(rel.tag) && enrichable.length > 0 && enrichable.every((h) => prevImages.has(h.imageUrl))) {
+						nextEnriched.add(rel.tag);
+					}
 				}
 			}
 			const latest = collected[0];
-			if (latest && !nextEnriched.has(latest.tag)) {
+			if (latest && latest.highlights.length > 0 && !nextEnriched.has(latest.tag)) {
 				await enrichReleaseVideos(latest);
 				nextEnriched.add(latest.tag);
 			}
@@ -353,7 +365,11 @@ export async function latestRelease(home: string, opts: { fresh?: boolean; apiUr
 	}
 	try {
 		const res = await fetch(opts.apiUrl, { headers: { accept: "application/vnd.github+json", "user-agent": "Pine" }, signal: AbortSignal.timeout(10_000) });
-		const parsed = res.ok ? parseRelease(await res.json()) : undefined;
+		if (!res.ok) {
+			await res.body?.cancel().catch(() => {});
+			return null;
+		}
+		const parsed = parseRelease(await res.json());
 		if (!parsed) return null;
 		await enrichReleaseVideos(parsed);
 		return parsed;
@@ -375,12 +391,12 @@ async function fetchAllowedMedia(rawUrl: string): Promise<Buffer | undefined> {
 			continue;
 		}
 		if (!res.ok || !res.body || Number(res.headers.get("content-length") ?? 0) > MAX_MEDIA_BYTES) { void res.body?.cancel().catch(() => {}); return undefined; }
-		const chunks: Buffer[] = [];
+		const chunks: Uint8Array[] = [];
 		let total = 0;
 		for await (const chunk of res.body as AsyncIterable<Uint8Array>) {
-			const buf = Buffer.from(chunk);
-			if ((total += buf.length) > MAX_MEDIA_BYTES) { void res.body.cancel().catch(() => {}); return undefined; }
-			chunks.push(buf);
+			// Returning from the loop cancels the stream through its iterator.
+			if ((total += chunk.length) > MAX_MEDIA_BYTES) return undefined;
+			chunks.push(chunk);
 		}
 		return Buffer.concat(chunks, total);
 	}
@@ -391,15 +407,16 @@ export async function releaseMedia(home: string, rawUrl: string): Promise<{ mime
 	if (!isAllowedReleaseMediaUrl(rawUrl)) return undefined;
 	const dir = path.join(home, "cache", "release-media");
 	const file = path.join(dir, crypto.createHash("sha256").update(rawUrl).digest("hex"));
-	try {
-		const bytes = fs.readFileSync(file);
-		const mime = sniffMedia(bytes.subarray(0, 16));
-		if (mime) return { mime, bytes };
-	} catch { /* cache miss */ }
 	const running = inFlightMedia.get(file);
 	if (running) return running;
 	const task = (async () => {
 		try {
+			// A cached video can be 20 MB. Share the read and keep it off the daemon's event loop.
+			const cached = await fs.promises.readFile(file).catch(() => undefined);
+			if (cached) {
+				const mime = sniffMedia(cached.subarray(0, 16));
+				if (mime) return { mime, bytes: cached };
+			}
 			const bytes = await fetchAllowedMedia(rawUrl);
 			const mime = bytes ? sniffMedia(bytes.subarray(0, 16)) : null;
 			if (!bytes || !mime) return undefined;

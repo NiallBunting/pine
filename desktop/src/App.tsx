@@ -1,7 +1,7 @@
 // The window: the list of agents and conversations at the side, the tabs along the top, one
 // conversation in the middle with its panel, and whatever lies over them for a moment (a list
 // to pick from, a question, the palette).
-import { AppWindowIcon, ArrowUpIcon, AudioLinesIcon, BookOpenIcon, CodeXmlIcon, DownloadIcon, HourglassIcon, RotateCwIcon, RadarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronsUpDownIcon, LaptopIcon, ServerIcon, ExternalLinkIcon, FolderIcon, FolderTreeIcon, ListIcon, MenuIcon, MessageSquareIcon, PlusIcon, SettingsIcon, StarIcon, TerminalSquareIcon, TriangleAlertIcon, UnplugIcon, XIcon } from "lucide-react";
+import { AppWindowIcon, ArrowUpIcon, AudioLinesIcon, BellIcon, BookOpenIcon, CodeXmlIcon, DownloadIcon, HourglassIcon, RotateCwIcon, RadarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronsUpDownIcon, LaptopIcon, ServerIcon, ExternalLinkIcon, FolderIcon, FolderTreeIcon, ListIcon, MenuIcon, MessageSquareIcon, PlusIcon, SettingsIcon, StarIcon, TerminalSquareIcon, TriangleAlertIcon, UnplugIcon, XIcon } from "lucide-react";
 import { useMediaQuery } from "usehooks-ts";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -22,14 +22,14 @@ import { COMMANDS } from "./commands.ts";
 import { TabMenu, type TabMenuAction } from "@/components/tab-menu";
 import { Conversation, ConversationSkeleton } from "./Conversation.tsx";
 import { Events } from "./Events.tsx";
-import { type Beside, isPlain, PANE, paneOf, ROOM, store, type UpdatePhase, useModel, useSignal } from "./model.ts";
+import { type Beside, PANE, paneOf, ROOM, store, type UpdatePhase, useModel, useSignal } from "./model.ts";
 import * as dock from "./dock.ts";
 import { ViewAside } from "./View.tsx";
 import { Breakable, MachineList, NewAgent, Settings, ThingDialog } from "./Settings.tsx";
 import { HomeFiles } from "./HomeFiles.tsx";
 import { Manual } from "./Manual.tsx";
 import { computerWord, firstScreen, isLocalHome, isPaired, localHomeOf, noMachineSaid } from "./machines.ts";
-import { ApprovalDialog, ApprovalsDialog } from "./ApprovalDialog.tsx";
+import { AttentionDrawer, AttentionTrigger } from "./Attention.tsx";
 import { Palette } from "./Palette.tsx";
 import { PairConfirm } from "./Pairing.tsx";
 import { PickDialog } from "./PickDialog.tsx";
@@ -781,6 +781,11 @@ function WindowControls() {
 							<DropdownMenuShortcut>{shortcut("⇧⌘O")}</DropdownMenuShortcut>
 						</DropdownMenuItem>
 					) : null}
+					<DropdownMenuItem data-window-menu="attention" data-toggle="attention" data-open={s.attentionOpen || undefined} disabled={waiting} onClick={() => s.toggleAttention()}>
+						<BellIcon />
+						Attention
+						<DropdownMenuShortcut>{shortcut("⇧⌘N")}</DropdownMenuShortcut>
+					</DropdownMenuItem>
 					<DropdownMenuItem data-window-menu="events" disabled={waiting} onClick={() => void s.openEvents()}>
 						<AudioLinesIcon />
 						Events
@@ -934,7 +939,7 @@ function GroupBar({ g, sides, column }: { g: dock.Group; sides: dock.Sides; colu
 		<header
 			data-slot="group-bar"
 			data-group={g.id}
-			className={cn("flex flex-none items-center gap-1 text-sm", sides.top ? "h-12 pt-2.5 pb-1.5 [-webkit-app-region:drag]" : "h-9", lead && "pl-window-buttons", tail && s.platform !== "darwin" && "pr-window-controls")}
+			className={cn("flex flex-none items-center gap-1 text-sm", sides.top ? "h-12 pt-2.5 pb-1.5 [-webkit-app-region:drag]" : "h-9", lead && "pl-window-buttons", tail && s.platform !== "darwin" && !s.attentionOpen && "pr-window-controls")}
 		>
 			{lead ? <HoverTooltip><TooltipTrigger render={<SidebarTrigger className="shrink-0 [-webkit-app-region:no-drag]" aria-label="Show the sidebar" />} /><TooltipContent side="bottom">Show the sidebar<Kbd>{shortcut("⌘B")}</Kbd></TooltipContent></HoverTooltip> : null}
 			{lead ? <ActivityRow calling={s.activity()} onOpen={(id) => void s.openCalling(id)} onClearUnread={() => s.clearUnread()} availableWidth={96} align="start" noDrag /> : null}
@@ -950,6 +955,7 @@ function GroupBar({ g, sides, column }: { g: dock.Group; sides: dock.Sides; colu
 			{tail ? (
 				<>
 					<span data-slot="drag-space" className={cn("h-full flex-1", s.local ? "min-w-16" : "min-w-0")} />
+					<AttentionTrigger noDrag />
 					<WindowControls />
 				</>
 			) : sides.top ? (
@@ -979,6 +985,7 @@ export function TitleBar() {
 				<NewConversationButton disabled={s.loadingWorkspace} noDrag />
 			</div>
 			<span data-slot="drag-space" className={cn("h-full flex-1", s.local ? "min-w-10 sm:min-w-16" : "min-w-0")} />
+			<AttentionTrigger noDrag />
 			<WindowControls />
 		</header>
 	);
@@ -1117,6 +1124,20 @@ function Edge({ h, next }: { h: dock.Handle; next?: string }) {
 	const row = h.dir === "row";
 	// From the shares as drawn, which keep each group at its least whatever the tree says: the edge moves from where it is seen.
 	const by = (px: number) => store.resizeSplit(h.split, dock.dragEdge(h.sizes, h.index, px, h.length, h.least), true);
+	const drag = useRef<{ pointer: number; start: number; edge: dock.Handle; sizes: number[] }>(undefined);
+	const resize = (e: React.PointerEvent<HTMLDivElement>) => {
+		const held = drag.current;
+		if (!held || held.pointer !== e.pointerId) return;
+		// Cancellation and lost capture can report (0, 0). Keep the last real position.
+		const { edge } = held;
+		if (e.type === "pointermove" || e.type === "pointerup") {
+			const pos = edge.dir === "row" ? e.clientX : e.clientY;
+			held.sizes = dock.dragEdge(edge.sizes, edge.index, pos - held.start, edge.length, edge.least);
+		}
+		const done = e.type !== "pointermove";
+		if (done) drag.current = undefined;
+		store.resizeSplit(edge.split, held.sizes, done);
+	};
 	return (
 		<div
 			data-slot="dock-edge"
@@ -1136,23 +1157,15 @@ function Edge({ h, next }: { h: dock.Handle; next?: string }) {
 			className={cn("absolute z-10 touch-none rounded-full after:absolute after:rounded-full after:bg-ring/0 after:transition-colors hover:after:bg-ring/50 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-hidden", row ? "cursor-col-resize after:inset-y-2 after:left-1/2 after:w-0.5 after:-translate-x-1/2" : "cursor-row-resize after:inset-x-2 after:top-1/2 after:h-0.5 after:-translate-y-1/2")}
 			style={{ left: h.rect.x, top: h.rect.y, width: h.rect.width, height: h.rect.height }}
 			onPointerDown={(e) => {
+				if (e.button !== 0 || drag.current) return;
 				e.preventDefault();
 				e.currentTarget.setPointerCapture(e.pointerId);
-				const from = row ? e.clientX : e.clientY;
-				const { sizes, length, least } = h;
-				const move = (ev: PointerEvent, done: boolean) => store.resizeSplit(h.split, dock.dragEdge(sizes, h.index, (row ? ev.clientX : ev.clientY) - from, length, least), done);
-				const el = e.currentTarget;
-				const onMove = (ev: PointerEvent) => move(ev, false);
-				const onUp = (ev: PointerEvent) => {
-					move(ev, true);
-					el.removeEventListener("pointermove", onMove);
-					el.removeEventListener("pointerup", onUp);
-					el.removeEventListener("pointercancel", onUp);
-				};
-				el.addEventListener("pointermove", onMove);
-				el.addEventListener("pointerup", onUp);
-				el.addEventListener("pointercancel", onUp);
+				drag.current = { pointer: e.pointerId, start: row ? e.clientX : e.clientY, edge: h, sizes: h.sizes };
 			}}
+			onPointerMove={resize}
+			onPointerUp={resize}
+			onPointerCancel={resize}
+			onLostPointerCapture={resize}
 			onDoubleClick={() => {
 				const split = dock.findNode(store.dock, h.split);
 				if (split?.kind === "split") store.resizeSplit(h.split, split.sizes.map(() => 1), true);
@@ -1338,21 +1351,6 @@ function NoTab() {
 }
 
 // ---- what lies over the window for a moment --------------------------------------------------------------
-
-function Asking() {
-	const s = useModel(store);
-	// A sign-in's choice is in none of these: its card is above the composer of its conversation.
-	const reqs = s.together();
-	const queue = s.waitingQueue();
-	// A list stays a list while it is open, down to its last row.
-	const list = useRef(false);
-	if (reqs.length > 1) list.current = true;
-	else if (!reqs.length || !isPlain(reqs[0])) list.current = false;
-	if (!reqs.length) return null;
-	if (list.current) return <ApprovalsDialog reqs={reqs} more={Math.max(0, queue.length - reqs.length)} />;
-	const pos = queue.findIndex((r) => r.id === reqs[0].id);
-	return <ApprovalDialog key={reqs[0].id} req={reqs[0]} position={pos >= 0 ? pos + 1 : 1} total={queue.length} />;
-}
 
 function Help({ close }: { close: () => void }) {
 	const keys: Array<[string, string]> = [
@@ -1606,6 +1604,17 @@ export function App() {
 	const [help, setHelp] = useState(false);
 	useEffect(() => void s.boot(), [s]);
 	useSignal("help", () => setHelp(true));
+	// Browser / preview shortcut for Attention (`⇧⌘N` / `Ctrl+Shift+N`), mirroring the Electron menu accelerator.
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") {
+				e.preventDefault();
+				s.toggleAttention();
+			}
+		};
+		window.addEventListener("keydown", onKey);
+		return () => window.removeEventListener("keydown", onKey);
+	}, [s]);
 	// A file dropped beside the input must not take the window to that file.
 	useEffect(() => {
 		const stop = (e: DragEvent) => e.preventDefault();
@@ -1649,8 +1658,11 @@ export function App() {
 							</>
 						) : null}
 						<ResizablePanel id="main" className="flex" minSize={MAIN_MIN}>
-							<SidebarSignals />
-							<DockArea column={column} />
+							<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+								<SidebarSignals />
+								<DockArea column={column} />
+							</div>
+							<AttentionDrawer />
 						</ResizablePanel>
 					</ResizablePanelGroup>
 				</SidebarProvider>
@@ -1666,7 +1678,6 @@ export function App() {
 			<ThingDialog />
 			{s.newAgent ? <NewAgent close={() => ((s.newAgent = false), s.touch())} made={(id) => ((s.newAgent = false), s.touch(), void s.openTab(id, "main"))} /> : null}
 			{s.palette ? <Palette /> : null}
-			<Asking />
 			<ConversationPreviewHoverHost />
 			{help ? <Help close={() => setHelp(false)} /> : null}
 		</div>

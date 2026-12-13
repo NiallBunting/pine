@@ -20,7 +20,7 @@ import { findServer, piMcp, serverStates } from "./mcp-config.ts";
 import { isKeyed, KEYED, searchState, signInSearch, signOutSearch } from "./search.ts";
 import { githubState, signInGitHub, signOutGitHub } from "./github.ts";
 import { addDecision, checkDecision, removeDecision, signInTypesafe, signOutTypesafe, TYPESAFE, typesafeSignedIn, usersOf, whereIs } from "./decisions.ts";
-import { addModelServer, checkServerName, listModelServers, lookAround, lookAt, modelKeys, modelRuntime, modelServerUsers, removeModelServer, serverUrl } from "./models.ts";
+import { addModelServer, checkServerName, listModelServers, lookAround, lookAt, modelKeys, modelRuntime, modelServerUsers, pingDiskModels, refreshModelServer, removeModelServer, serverKey, serverUrl, setDefaultLimits } from "./models.ts";
 import type { Router } from "./router.ts";
 import { pineVersion } from "./service.ts";
 import { audit, isInside, realish, sandboxAvailable, skillFolders } from "./security.ts";
@@ -61,11 +61,12 @@ const SHARED_ABOUT: Record<string, string> = {
 function textOf(file: string): string | undefined {
 	let fd: number | undefined;
 	try {
-		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-		if (!fs.fstatSync(fd).isFile()) return undefined;
-		const buf = Buffer.alloc(Math.min(fs.fstatSync(fd).size, MAX_TEXT * 4));
-		fs.readSync(fd, buf, 0, buf.length, 0);
-		return buf.toString("utf8").slice(0, MAX_TEXT);
+		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) return undefined;
+		const buf = Buffer.alloc(Math.min(stat.size, MAX_TEXT * 4));
+		const read = fs.readSync(fd, buf, 0, buf.length, 0);
+		return buf.toString("utf8", 0, read).slice(0, MAX_TEXT);
 	} catch {
 		return undefined;
 	} finally {
@@ -164,14 +165,20 @@ export class Logins {
 		const ask = (question: NonNullable<LoginView["question"]>) =>
 			new Promise<string>((resolve, reject) => {
 				if (s.done) return reject(new Error("cancelled"));
+				const cancel = () => reject(new Error("cancelled"));
+				s.abort.signal.addEventListener("abort", cancel, { once: true });
 				s.question = question;
 				s.answer = (value) => {
+					s.abort.signal.removeEventListener("abort", cancel);
 					s.question = undefined;
 					s.answer = undefined;
-					if (question.secret) this.secret(value);
-					resolve(value);
+					try {
+						if (question.secret) this.secret(value);
+						resolve(value);
+					} catch (e) {
+						reject(e);
+					}
 				};
-				s.abort.signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
 			});
 		const prompter: Prompter = {
 			text: (message) => ask({ message, secret: false }),
@@ -360,8 +367,9 @@ export class OwnerApi {
 		// The views of the app's panel and the one in force (none: the app shows no panel), and a view's code,
 		// its types taken away. The daemon runs none of it: the app runs it in a sandboxed frame.
 		if (at === "views") {
-			const views = listViews(cfg.home).map((v) => ("problem" in v ? { id: v.id, problem: v.problem } : { id: v.id }));
-			return { view: viewInForce(cfg.ui.view, listViews(cfg.home)) ?? null, chosen: cfg.ui.view ?? null, views };
+			const entries = listViews(cfg.home);
+			const views = entries.map((v) => ("problem" in v ? { id: v.id, problem: v.problem } : { id: v.id }));
+			return { view: viewInForce(cfg.ui.view, entries) ?? null, chosen: cfg.ui.view ?? null, views };
 		}
 		if (parts[0] === "views" && parts.length === 2) return viewCode(cfg.home, parts[1]);
 		if (at === "shared") return SHARED_FILES.map((name) => ({ name, about: SHARED_ABOUT[name] ?? "", text: ownText(textOf(path.join(cfg.home, name)) ?? "") }));
@@ -369,9 +377,14 @@ export class OwnerApi {
 		// The skill folders agents keep themselves: folders in their workspaces, whose skills are files they edit.
 		// `listed` says whether it is the agent's own entry, which can be taken out here (one in pine.json is not).
 		if (at === "skills/folders") {
-			return Object.values(cfg.agents).flatMap((a) =>
-				skillFolders(cfg, a).map((dir) => ({ agent: a.id, dir, folder: path.relative(realish(a.workspace), dir).split(path.sep).join("/"), skills: allSkills(cfg).filter((s) => s.agent === a.id && s.folder !== undefined && realish(s.folder) === dir).map((s) => s.name), listed: a.skills.some((x) => realish(x) === dir) })),
-			);
+			const folders = Object.values(cfg.agents).flatMap((agent) => skillFolders(cfg, agent).map((dir) => ({ agent, dir })));
+			if (!folders.length) return [];
+			const skills = allSkills(cfg).flatMap((s) => s.folder === undefined ? [] : [{ agent: s.agent, dir: realish(s.folder), name: s.name }]);
+			return folders.map(({ agent, dir }) => ({
+				agent: agent.id, dir, folder: path.relative(realish(agent.workspace), dir).split(path.sep).join("/"),
+				skills: skills.filter((s) => s.agent === agent.id && s.dir === dir).map((s) => s.name),
+				listed: agent.skills.some((x) => realish(x) === dir),
+			}));
 		}
 		if (at === "skills/unread") return allUnreadSkills(cfg).map((s) => ({ ...s, file: s.file.split(path.sep).join("/") }));
 		// Extensions installed into pine's home, and what pi itself has for the owner to bring over (never loaded from there).
@@ -400,11 +413,15 @@ export class OwnerApi {
 			// how it is signed in now: in the browser ("oauth") or with a key ("api_key"), so that a key for
 			// a provider that also has a subscription (Anthropic, OpenAI) is not taken for the subscription.
 			const rt = this.manager.models;
-			const via = (id: string) => (rt.hasConfiguredAuth(id) ? (rt.isUsingOAuth(id) ? "oauth" : "api_key") : undefined);
-			// An ACP program is a provider of pi's too, but it has its own list and its own sign-in (GET /acp).
-			const acp = (p: any) => safe(() => p.getModels().some((m: any) => m.api === ACP_API), false);
 			const hidden = new Set(cfg.providers.hidden);
-			return rt.getProviders().filter((p: any) => !acp(p)).map((p: any) => ({ id: p.id, name: p.name, signedIn: rt.hasConfiguredAuth(p.id), via: via(p.id), models: safe(() => p.getModels().length, 0), oauth: Boolean(p.auth?.oauth), apiKey: Boolean(p.auth?.apiKey), hidden: hidden.has(p.id) })).sort((a: any, b: any) => Number(b.signedIn) - Number(a.signedIn) || a.id.localeCompare(b.id));
+			return rt.getProviders().flatMap((p: any) => {
+				const models = safe(() => p.getModels(), []);
+				// ACP programs have their own list and sign-in (GET /acp).
+				if (models.some((m: any) => m.api === ACP_API)) return [];
+				const signedIn = rt.hasConfiguredAuth(p.id);
+				const via = signedIn ? (rt.isUsingOAuth(p.id) ? "oauth" : "api_key") : undefined;
+				return [{ id: p.id, name: p.name, signedIn, via, models: models.length, oauth: Boolean(p.auth?.oauth), apiKey: Boolean(p.auth?.apiKey), hidden: hidden.has(p.id) }];
+			}).sort((a, b) => Number(b.signedIn) - Number(a.signedIn) || a.id.localeCompare(b.id));
 		}
 		if (at === "mcp/states") return serverStates(cfg);
 		if (at === "search") return searchState(cfg);
@@ -767,7 +784,15 @@ export class OwnerApi {
 			const given = str(body.key);
 			if (given) this.sources?.keepOut([given]);
 			// Asked without a key first: one that the server does not want is not kept.
-			let look = await lookAt(baseUrl);
+			// If Ping is installed on disk but not currently running, fall back to its verified models folder.
+			let look: Awaited<ReturnType<typeof lookAt>>;
+			try {
+				look = await lookAt(baseUrl);
+			} catch (e) {
+				const disk = !given ? pingDiskModels(baseUrl) : undefined;
+				if (disk?.models.length) look = { locked: false, models: disk.models, ping: true };
+				else throw e;
+			}
 			let key: string | undefined;
 			if (look.locked) {
 				if (!given) throw new Refusal(409, `${new URL(baseUrl).host} wants a key. Send it as "key"`, { locked: true });
@@ -784,6 +809,7 @@ export class OwnerApi {
 				const unsized = !context && look.models.some((m) => !m.contextWindow);
 				throw new Refusal(400, errText(e), unsized ? { unsized: true } : undefined);
 			}
+			if (look.ping) setDefaultLimits(cfg, models, 1);
 			const chosen = await this.modelsChanged(name);
 			return { models, ...(chosen ? { chosen } : {}) };
 		}
@@ -813,6 +839,26 @@ export class OwnerApi {
 			}
 			await plan.apply();
 			return { model: plan.ref, changed: plan.lines.slice(1) };
+		}
+		if (at === "models/servers/refresh") {
+			const name = String(body.name ?? "");
+			const existing = listModelServers(cfg.home).find((s) => s.name === name);
+			if (!existing) throw new Refusal(404, `there is no model server "${name}"`);
+			let look: Awaited<ReturnType<typeof lookAt>>;
+			try {
+				look = await lookAt(existing.baseUrl, serverKey(cfg.home, name));
+			} catch (e) {
+				const disk = pingDiskModels(existing.baseUrl);
+				const isPingServer = /^ping(?:-\d+)?$/i.test(name) || Boolean(disk && existing.models.some((m) => disk.models.some((d) => d.id === m.id)));
+				if (disk && isPingServer) {
+					if (!disk.models.length) throw new Refusal(400, `no installed models found in ${disk.home}/models`);
+					look = { locked: false, models: disk.models, ping: true };
+				} else throw e;
+			}
+			if (look.locked) throw new Refusal(409, `${name} did not accept the key pine has for it`, { locked: true });
+			const res = refreshModelServer(cfg, name, look.models, look.ping || /^ping(?:-\d+)?$/i.test(name) ? { defaultLimit: 1 } : undefined);
+			const chosen = await this.modelsChanged(name);
+			return { name, ...res, ...(chosen ? { chosen } : {}) };
 		}
 		if (at === "models/servers/remove") {
 			const name = String(body.name ?? "");
@@ -877,11 +923,14 @@ export class OwnerApi {
 				if (typeof body.path !== "string" || typeof body.text !== "string") throw new Refusal(400, "path and text required: the file, from the top of the folder, and what it is to hold");
 				if (Buffer.byteLength(body.text, "utf8") > MAX_EDIT) throw new Refusal(413, `that is too much for one file here (at most ${MAX_EDIT} bytes)`);
 			} else if (!["folder", "file", "rename", "copy", "move", "delete"].includes(String(body.op))) throw new Refusal(400, 'op: "folder", "file", "rename", "copy", "move" or "delete"');
-			// A conversation works in a folder of the owner's or in its agent's workspace. Neither is
-			// pine's home or pine's code, nor holds them: where one would be, nothing is changed.
+			// A conversation works in a folder of the owner's or in its agent's workspace. Outside bypass,
+			// neither is pine's home or pine's code, nor holds them: where one would be, nothing is changed.
 			const base = realish(root);
-			for (const own of [realish(cfg.home), realish(PINE_ROOT)]) if (base === own || isInside(base, own)) throw new Refusal(403, "pine's own files are not changed through a conversation's folder");
-			if (isInside(realish(PINE_ROOT), base)) throw new Refusal(403, "pine's own code is not changed through a conversation's folder");
+			const bypass = manager.sessionLevel(cfg.agents[parts[1]], str(body.session) ?? "main") === "bypass";
+			if (!bypass) {
+				for (const own of [realish(cfg.home), realish(PINE_ROOT)]) if (base === own || isInside(base, own)) throw new Refusal(403, "pine's own files are not changed through a conversation's folder");
+				if (isInside(realish(PINE_ROOT), base)) throw new Refusal(403, "pine's own code is not changed through a conversation's folder");
+			}
 			if (parts[3] === "write") return conflict(writeText(root, body.path as string, body.text as string));
 			// In the agent's workspace its own files stay where they are; they are edited, not deleted, moved or renamed.
 			const own = base === realish(cfg.agents[parts[1]].workspace) ? WORKSPACE_FILES : [];

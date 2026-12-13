@@ -170,12 +170,16 @@ const SYNONYMS: string[][] = [
 	["mode", "auto", "safe", "manual", "bypass", "autonomy"],
 	// Other tools' words for bypass mode.
 	["bypass", "yolo", "unrestricted"],
-	// What an owner calls a critical action, asked about in every mode.
-	["critical", "dangerous", "destructive", "risky", "harmful"],
+	// What an owner calls a critical action (Hard Red Line), asked about in auto/safe/manual.
+	["critical", "dangerous", "destructive", "risky", "harmful", "redline", "redlines", "irreversible"],
+	// Persistent ordered permission rules ("Always allow", allowlists/denylists).
+	["permissions", "allowlist", "denylist", "blocklist", "whitelist", "blacklist", "persist", "persistent", "permanent", "permanently", "saved"],
+	// Cloud metadata endpoints hard-blocked in the browser.
+	["metadata", "imds", "ssrf", "linklocal"],
 	// The main agent administers pine: people call it "the admin".
 	["administer", "admin", "administrator", "manage", "management"],
 	// A local address the browser may reach once allowed.
-	["localhost", "devserver", "lan", "intranet"],
+	["localhost", "loopback", "devserver", "lan", "intranet"],
 	// What an owner says when the subscription's throttle swallowed an event.
 	["throttle", "dropped", "lost", "missed", "skipped", "ignored"],
 	["bookmark", "bookmarks", "favorite", "favourite", "star"],
@@ -232,6 +236,9 @@ const PHRASES: Array<[RegExp, string]> = [
 	[/\bget(?:ting)?\s+started\b/gi, "onboarding getting started"],
 	// "set up", "set pine up", "setting up". Not "set something up": the setup tools answer that.
 	[/\bset(?:ting)?\s+(pine\s+)?up\b/gi, "setup $1"],
+	[/\bred\s+lines?\b/gi, "redline critical"],
+	[/\balways\s+allow\b/gi, "permissions persist always allow"],
+	[/\bsaved\s+permissions?\b/gi, "permissions saved persist"],
 ];
 
 const SYNONYM_MAP = new Map<string, Set<string>>();
@@ -468,11 +475,13 @@ export function createManual(parts: Part[]): Manual {
 			const weighted: Array<[string, number, number]> = direct.map((w, i) => [w, 1, i]);
 			// A name typed in one piece.
 			const joined = query.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
-			direct.forEach((w, i) => {
-				for (const syn of SYNONYM_MAP.get(w) ?? []) if (!direct.includes(syn)) weighted.push([syn, 0.5, i]);
+			const joinedStem = joined.length > 5 ? stem(joined) : undefined;
+			const own = new Set(direct);
+			const synonyms = direct.map((w) => [...(SYNONYM_MAP.get(w) ?? [])]);
+			synonyms.forEach((group, i) => {
+				for (const syn of group) if (!own.has(syn)) weighted.push([syn, 0.5, i]);
 			});
 			const terms = new Set(weighted.map(([w]) => w));
-			const own = new Set(direct);
 			const hits = index
 				.map((entry) => {
 					let total = 0;
@@ -490,12 +499,12 @@ export function createManual(parts: Part[]): Manual {
 					total *= covered / direct.length;
 					// A title that says what was asked, in the query's words or in the manual's own for them.
 					const title = entry.fields[0].tf;
-					const named = direct.filter((w) => title.has(w) || [...(SYNONYM_MAP.get(w) ?? [])].some((syn) => title.has(syn))).length;
+					const named = direct.filter((w, i) => title.has(w) || synonyms[i].some((syn) => title.has(syn))).length;
 					// A title that is the query, word for word, is the thing that was asked for by its name: "/redo", "bashTimeoutSec".
 					const exact = direct.length === entry.fields[0].len && direct.every((w) => title.has(w));
 					if (named === direct.length) total += exact ? 6 : direct.length === entry.fields[0].len ? 4 : 2.5;
 					else total += (named / direct.length) * 1.5;
-					if (joined.length > 5 && title.has(stem(joined))) total += 4;
+					if (joinedStem && title.has(joinedStem)) total += 4;
 					// A question in several words asks how something is; the section explains it, a row only names it.
 					if (direct.length >= 3 && entry.part.kind === "section") total *= 1.25;
 					// Two words asked for together and standing together ("all agents", "outside content") say more than each alone.
@@ -526,12 +535,14 @@ export function createManual(parts: Part[]): Manual {
 			return { query, total: hits.length, hits: shown.map(({ entry, total }) => ({ id: entry.part.id, where: where(entry.part), kind: entry.part.kind, chars: entry.part.text.length, note: entry.part.note, line: bestLine(entry.part, own, terms), score: Math.round(total * 100) / 100 })) };
 		},
 		read(wanted) {
-			const m = /^(.*?)(?:@(\d+))?$/.exec(String(wanted ?? "").trim())!;
+			const m = /^(.*?)(?:@(\d+))?$/.exec(String(wanted ?? "").trim());
+			if (!m) return { unknown: wanted, near: [] };
 			const raw = m[1].replace(/\.md(?=#|$)/, "");
 			const lower = raw.toLowerCase();
 			const part = byId.get(raw) ?? byId.get(lower) ?? (() => {
 				// Only the last piece given ("telegram"): fine when one part ends that way.
-				const tail = parts.filter((p) => p.id.split(/[#/]/).at(-1) === slug(lower));
+				const suffix = slug(lower);
+				const tail = parts.filter((p) => p.id.split(/[#/]/).at(-1) === suffix);
 				const sections = tail.filter((p) => p.kind === "section");
 				return sections.length === 1 ? sections[0] : tail.length === 1 ? tail[0] : undefined;
 			})();
@@ -551,7 +562,7 @@ export function createManual(parts: Part[]): Manual {
 	};
 }
 
-let cached: { stamp: string; manual: Manual } | undefined;
+let cached: { stamp: string; parts: Part[]; base?: Manual; extended?: { key: string; manual: Manual } } | undefined;
 
 /**
  * pine's manual, read once and again only when a file of it has changed. `extra` are parts that
@@ -560,8 +571,13 @@ let cached: { stamp: string; manual: Manual } | undefined;
 export function pineManual(docsDir: string, extra: Part[] = []): Manual {
 	const refs = path.join(docsDir, "references");
 	const stamp = [path.join(docsDir, "SKILL.md"), ...(fs.existsSync(refs) ? fs.readdirSync(refs).map((f) => path.join(refs, f)) : [])].map((f) => `${f}:${fs.statSync(f, { throwIfNoEntry: false })?.mtimeMs ?? 0}`).join("|");
-	if (!cached || cached.stamp !== stamp) cached = { stamp, manual: createManual(loadManual(docsDir)) };
-	return extra.length ? createManual([...cached.manual.parts, ...extra]) : cached.manual;
+	if (!cached || cached.stamp !== stamp) cached = { stamp, parts: loadManual(docsDir) };
+	if (!extra.length) return (cached.base ??= createManual(cached.parts));
+	// The agent tool rebuilds its source-type rows on each call. Cache only the latest set,
+	// separately from the plain manual used by the CLI and the apps.
+	const key = JSON.stringify(extra);
+	if (cached.extended?.key !== key) cached.extended = { key, manual: createManual([...cached.parts, ...extra]) };
+	return cached.extended.manual;
 }
 
 /** Cut a long text into pages at a blank line, so that a paragraph or a table row stays whole where it can. */

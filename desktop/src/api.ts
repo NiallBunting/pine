@@ -116,7 +116,13 @@ async function call<T>(method: "GET" | "POST", url: string, body?: unknown): Pro
 
 const get = <T>(url: string) => call<T>("GET", url);
 /** A file's bytes, which the main process hands on as base64. */
-export const bytesOf = (base64: string) => Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+export function bytesOf(base64: string): Uint8Array<ArrayBuffer> {
+	// Uint8Array.from on a string first collects every character into an intermediate array.
+	const raw = atob(base64);
+	const bytes = new Uint8Array(raw.length);
+	for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+	return bytes;
+}
 const post = <T>(url: string, body: unknown = {}) => call<T>("POST", url, body);
 const e = encodeURIComponent;
 const qs = (o: Record<string, string | number | undefined>) => {
@@ -359,14 +365,36 @@ export interface ApprovalDetails {
 	more?: { label: string; text: string; mono?: boolean };
 }
 
+/** An open or settled question tracked by the daemon across all agents (`GET /questions`). */
+export interface KeptQuestion extends AskedQuestion {
+	id: number;
+	agent: string;
+	session: string;
+	task: number;
+	at: number;
+	state: "open" | "answered" | "cancelled";
+	answer?: string;
+	by?: string;
+	created: number;
+	decided?: number;
+}
+
 export interface Approval {
 	/** What `why` warns of, as values: the list of several requests marks each with them. */
 	critical?: boolean;
 	tainted?: boolean;
 	id: string;
 	agent: string;
+	/** For a question an event source asks itself (`agent` names the source): the agent that source belongs to. */
+	of?: string;
 	task: number;
 	root?: number;
+	/** Owning conversation provenance resolved by the daemon. */
+	session?: string;
+	group?: string;
+	folder?: string;
+	branch?: string;
+	title?: string;
 	tool: string;
 	summary: string;
 	details?: ApprovalDetails;
@@ -375,8 +403,20 @@ export interface Approval {
 	expires?: number;
 	remember?: string;
 	holds?: string;
+	persist?: { action: string; target: string; label: string };
 	inputs?: Array<{ name: string; label: string; secret?: boolean }>;
 	choices?: string[];
+}
+
+export interface PermissionRule {
+	action: string;
+	target: string;
+	effect: "allow" | "ask" | "deny";
+}
+
+export interface PermissionsList {
+	global: PermissionRule[];
+	agents: Record<string, PermissionRule[]>;
 }
 
 export interface Todo {
@@ -760,7 +800,7 @@ export interface ModelServer {
 	runs?: number;
 }
 
-/** A model server that answered on one of the usual ports of this computer (`GET /models/local`). */
+/** A model server that answered on one of the usual ports of this computer, or was detected on disk (`GET /models/local`). */
 export interface LocalServer {
 	/** The name it is added under. */
 	id: string;
@@ -771,6 +811,8 @@ export interface LocalServer {
 	models: string[];
 	/** Pinecone's MCP server, which answered beside it. */
 	mcp?: string;
+	/** Home directory where a local installation (such as Ping) was detected on disk. */
+	home?: string;
 }
 
 export interface Provider {
@@ -1208,7 +1250,12 @@ export const api = {
 	setMode: (agent: string, mode: string | null, session?: string, anyway = false) => post<{ mode: AgentInfo["mode"]; override?: AgentInfo["mode"] }>(`${a(agent)}/mode`, { mode, ...(session ? { session } : {}), ...(anyway ? { anyway: true } : {}) }),
 	setModel: (agent: string, model: string | null, session?: string) => post<{ model?: string; override?: string }>(`${a(agent)}/model`, session ? { session, model } : { model }),
 	approvals: () => get<Approval[]>("/approvals"),
-	decide: (id: string, allow: boolean, always = false, values?: Record<string, string>) => post<{ decided: boolean }>(`/approvals/${e(id)}`, { allow, always, values }),
+	decide: (id: string, allow: boolean, always = false, values?: Record<string, string>, persist = false) => post<{ decided: boolean }>(`/approvals/${e(id)}`, { allow, always, values, ...(persist ? { persist: true } : {}) }),
+	permissions: () => get<PermissionsList>("/permissions"),
+	updatePermissions: (body: { scope: string; add?: PermissionRule; remove?: number }) => post<PermissionsList>("/permissions", body),
+	questions: (status: "open" | "answered" | "cancelled" | "all" = "open") => get<KeptQuestion[]>(`/questions${qs({ status, limit: 200 })}`),
+	answerQuestion: (id: number, answer: string) => post<{ decided: boolean; task?: number }>(`/questions/${id}/answer`, { answer }),
+	cancelQuestion: (id: number) => post<{ decided: boolean }>(`/questions/${id}/cancel`, {}),
 	tabs: () => get<{ tabs: Array<{ agent: string; session: string }>; active: number; code?: boolean; notify?: boolean }>("/ui/tabs"),
 	saveTabs: (tabs: Array<{ agent: string; session: string }>, active: number, code: boolean) => post<{ ok: boolean }>("/ui/tabs", { tabs, active, code }),
 	events: (topic?: string, limit = 200) => get<PineEvent[]>(`/events${qs({ topic, limit })}`),
@@ -1356,6 +1403,8 @@ export const api = {
 	/** The model servers on the usual ports of this computer, asked by the daemon. */
 	localServers: () => get<{ found: LocalServer[] }>("/models/local"),
 	addModelServer: (body: { name: string; url: string; key?: string; context?: number }) => post<{ models: string[]; chosen?: string }>("/models/servers", body),
+	/** Re-query a connected model server and sync its models in models.json. */
+	refreshModelServer: (name: string) => post<{ name: string; models: string[]; added: string[]; removed: string[]; chosen?: string }>("/models/servers/refresh", { name }),
 	/** How many runs a model takes at a time: a number, or `null` for pine's own limit. */
 	limitModel: (name: string, model: string, limit: number | null) => post<{ name: string; model: string; limit?: number; runs: number }>("/models/servers/limit", { name, model, limit }),
 	removeModelServer: (name: string) => post<{ removed: boolean }>("/models/servers/remove", { name }),

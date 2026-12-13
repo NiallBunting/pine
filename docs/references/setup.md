@@ -1,6 +1,6 @@
 # Setup by asking an agent
 
-Agents configure pine through validated setup tools rather than editing config files, which stay closed in every mode (`bypass` included). Each tool checks inputs, asks confirmation where required, writes only its entries, and cleans them up on removal. Hand edits ([configuration.md](configuration.md)) and CLI commands ([commands.md](commands.md)) remain available.
+Agents configure pine through validated setup tools rather than editing config files (which stay closed outside `bypass` mode). Each tool checks inputs, asks confirmation where required, writes only its entries, and cleans them up on removal. Hand edits ([configuration.md](configuration.md)) and CLI commands ([commands.md](commands.md)) remain available.
 
 ## Who can set up what
 
@@ -30,8 +30,9 @@ Plan mode blocks all setup mutations and `workspace_files` with `ask: true`; rea
 
 | When pine asks | Tools and conditions |
 |---|---|
-| **Always (every mode, `bypass` included)** | `remove_agent`; `add_source_type`, `remove_source_type`; `add_extension`, `update_extension`, `remove_extension`; `sign_in`, `sign_out`, `sign_in_mcp_server`; `cleanup` shortening retention or dropping protection (lower days/MB, looser `tidy`, adding/shortening `sweep`, `unprotect`); `clean_workspace` when `tidy` is `ask`, `ask: true` is passed, or `days < idleDays` under `auto`; `board_remove` on an `agent`/`global` board; every secret-input dialog (`add_source` required/`ask` secrets, `add_mcp_server` `secrets`, `add_decision_model` `url` + `key: true`, `add_model_server` API key dialog when locked) |
-| **Outside `bypass`** | `add_mcp_server` (no secrets); `add_source` (no secrets) when opening an outside folder, connection, or port, or with `own: true`, `scope: "global"`, taint, or `manual`; `subscribe` (`global`, `agent` from non-main conversation, taint, or `manual`); `add_schedule` and managed `add_skill` (`global`, `agent` from non-main, taint, or `manual`); `add_skill` and `remove_skill` with `folder`; `remove_source`, `remove_mcp_server`, `remove_schedule`, managed `remove_skill` (non-local or non-main `agent` scope, taint, or `manual`); main agent's `remove_*` and `unsubscribe` for another agent/conversation (`agent`/`conversation`); `create_agent`, `update_agent`, `rename_agent`, `set_setting`; `add_route`, `remove_route`, `add_decision_model` (no `key`), `remove_decision_model`; `add_model_server` (address check), `remove_model_server`, `add_model`, `configure_model`, `remove_model`; `remove_conversation`, `remove_group`; `set_conversation` only in `manual` or when closing a non-main tab with conversation-scoped subscriptions; `set_notifications` (`manual` or tainted); `cleanup` `now` (`manual` or tainted) and `remove` (`manual`, tainted, or `trashDays: 0`); `request_access` (sandboxed modes) |
+| **Always (including `bypass`, only when secrets/answers are needed)** | Every secret-input dialog (`add_source` required/`ask` secrets, `add_mcp_server` `secrets`, `add_decision_model` `url` + `key: true`, `add_model_server` API key dialog when locked, keyed `sign_in`) and interactive `sign_in` OAuth/token prompts |
+| **`auto`** | Routine setup runs without confirmation. See [which changes still require approval](security.md#routine-setup-vs-high-risk-confirms). |
+| **`safe` and `manual`** | `remove_agent`; `add_source_type`, `remove_source_type`; `add_extension`, `update_extension`, `remove_extension`; `sign_out`, `sign_in` / `sign_in_mcp_server` pre-confirmation; `cleanup` shortening retention or dropping protection; `clean_workspace` (`tidy: "ask"`, `ask: true`, or `days < idleDays`); `board_remove` on an `agent`/`global` board; `add_mcp_server` (no secrets); `add_source` (no secrets) when opening an outside folder, connection, or port, or with `own: true`, `scope: "global"`, or `manual`; `subscribe` (`global`, `agent` from non-main conversation, or `manual`); `add_schedule` and managed `add_skill` (`global`, `agent` from non-main, or `manual`); `add_skill` and `remove_skill` with `folder`; `remove_source`, `remove_mcp_server`, `remove_schedule`, managed `remove_skill` (non-local or non-main `agent` scope, or `manual`); main agent's `remove_*` and `unsubscribe` for another agent/conversation (`agent`/`conversation`); `create_agent`, `update_agent`, `rename_agent`, `set_setting`; `add_route`, `remove_route`, `add_decision_model` (no `key`), `remove_decision_model`; `add_model_server` (address check), `remove_model_server`, `add_model`, `configure_model`, `remove_model`; `remove_conversation`, `remove_group`; `set_conversation` only in `manual` or when closing a non-main tab with conversation-scoped subscriptions; `set_notifications` (`manual`); `cleanup` `now` (`manual`) and `remove` (`manual` or `trashDays: 0`); `request_access` (sandboxed modes) |
 | **`manual` mode only** | `rename_group`; own `unsubscribe`; own-conversation clean `subscribe`; `board_remove` on a `local` board |
 | **Never** | Listing/read-only tools (`sources`, `schedules`, `mcp_servers`, `skills`, `models`, `agents`, `settings`, `routes`, `extensions`, `storage`, `conversations`, `read_conversation`, `boards`, `board_read`, read-only `cleanup`, read-only `set_notifications`, `workspace_files` without `ask: true`, `stop_program`, `remove_worktree` without `name`); clean own-conversation (or `main`) `add_source` (in-workspace), `add_schedule`, managed `add_skill`, and removals; clean non-`manual` `set_notifications`; `set_conversation` pin/open/rename/group/subscription-free close outside `manual`; `cleanup` lengthening retention or adding `protect`; `clean_workspace` under `tidy: "auto"` with `days >= idleDays` |
 
@@ -49,7 +50,7 @@ Main agent only; changes roll back if pine's config loader rejects them.
 
 - **Create (`create_agent`):** `id` (`^[a-z][a-z0-9_-]{1,30}$`, 2–31 chars starting with a lowercase letter), `instructions` (first paragraph = delegation purpose), optional `model`, `tools` (default all 7 built-ins), `color`, `notify` (default `true`; pass `false` for autonomous/background agents that notify via another channel or run silently on events/schedules). Opens a tab immediately with no MCP servers or sources ([agents.md](agents.md)). Sub-agents use `subagent`, not `create_agent`.
 - **Update (`update_agent`):** updates only given fields below; warns when widening access (`auto`, `bypass`, `network`, `listen`). Refuses pine's home, pine's code, and other agents' workspaces. Applies next message; CLI: `pine agent update <id>`. Any agent can also toggle its own `notify` setting via `set_notifications` ([agents.md](agents.md#background-notifications)).
-- **Rename (`rename_agent`):** moves folder, conversations, routes, source/schedule topics (`source/<name>@<new-id>/...`), webhooks (`/hook/<name>@<new-id>`), `delegates`, all-agent lists, `main` in `pine.json`, `.env` secrets, boards, tasks, and KV state. Refused while busy, with running programs, or for `main` itself (use Settings > Agents or `pine agent rename <id> <new-id>`). Leaves `AGENTS.md` and event log text untouched.
+- **Rename (`rename_agent`):** moves folder, conversations, routes, source/schedule topics (`source/<name>@<new-id>/...`), webhooks (`/hook/<name>@<new-id>`), `delegates`, all-agent lists, `main` in `pine.json`, `.env` secrets, boards, tasks, and KV state. Refused while busy, with running programs, or for `main` itself (use Settings > Agents or `pine agent rename <id> <new-id>`). The same agent keeps admin rights even if `main` was unset. `AGENTS.md` and event log text stay untouched.
 - **Remove (`remove_agent`):** stops work; removes conversations, sources, MCP servers, schedules, skills, designs, boards/tasks/KV, routes (`agent`, `of`, `run.agent`), `.env` secrets, and references; deletes `agents/<id>`, `sandbox/<id>`, `trash/<id>`. `keep_files: true` moves `agents/<id>` to `removed/<id>-<time>`. External workspaces and event log stay. Main cannot remove itself (`pine agent remove <id>`).
 - **Act for another agent:** main can pass `agent` (and optional `conversation`) to `cleanup`, `sources`, `subscribe`, `unsubscribe`, `add_source`, `remove_source`, `mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `schedules`, `add_schedule`, `remove_schedule`, `skills`, `add_skill`, and `remove_skill`. Calls follow target rules; removals and `unsubscribe` ask outside `bypass`.
 
@@ -66,7 +67,7 @@ Main agent only; changes roll back if pine's config loader rejects them.
 | `tooling` | Full replacement for agent's `TOOLS.md`; empty clears it |
 | `model` | `provider/model` or `"default"` |
 | `thinking` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
-| `mode` | `auto`, `safe`, `manual`, `bypass`, `plan`, or `"default"` ([security.md](security.md)) |
+| `mode` | `auto`, `safe`, `manual`, `bypass`, `plan`, or `"default"` to inherit `defaults.mode` (`auto` if unset). Outside `bypass`, pine asks before switching an agent to `bypass`, even by inheritance ([security.md](security.md)). |
 | `tools` | Full comma-separated list from `read, bash, edit, write, grep, find, ls` |
 | `delegates` | Full comma-separated agent ids (`*` = all except `main`) |
 | `network` | Boolean; shell network access in sandbox |
@@ -85,7 +86,7 @@ Main agent only; changes roll back if pine's config loader rejects them.
 |---|---|
 | `defaults.model` | Default `provider/model` for agents without one |
 | `defaults.thinking` | Default reasoning level (`off`–`max`) |
-| `defaults.mode` | Default mode (`auto`, `safe`, `manual`, `bypass`, `plan`) *(warns)* |
+| `defaults.mode` | Default mode for owner chats. Outside `bypass`, pine asks before setting `auto` or `bypass`. This includes resetting `safe`, `manual` or `plan` to `"default"`, which restores `auto` *(warns)*. |
 | `defaults.judge` | Model for `/goal` judge (unset: agent's own) |
 | `defaults.checker` | Model for `/swarm` answer checker (unset: agent's own) |
 | `defaults.introduce` | Boolean; agents introduce themselves on first reply |
@@ -115,8 +116,6 @@ Main agent only; changes roll back if pine's config loader rejects them.
 | `cleanup.logMb` | Max pine log size in MB |
 | `security.askAccess` | Boolean; prompt automatically when a sandboxed agent hits a blocked path or network |
 | `security.approvalTimeout` | Approval timeout (e.g. `5m`) before auto-denying *(restart)* |
-| `security.taint` | Outside-content tracking: `session`, `run`, or `off` *(warns)* |
-| `security.bypassWhenTainted` | Boolean; keep `bypass` active after outside content *(warns)* |
 | `ui.theme` | Pine app theme name from `themes/` |
 | `ui.view` | Pine app side-panel view name from `views/`, or `off` |
 | `ui.toolCalls` | Live tool-call display: `compact`, `standard`, or `extended` |
@@ -128,10 +127,11 @@ Main agent only; changes roll back if pine's config loader rejects them.
 
 ### A model server on this computer
 
-Pine app **Onboarding** > **A model on this computer** ([desktop.md](desktop.md)) probes only `127.0.0.1` on three ports and adds nothing until picked:
+Pine app **Onboarding** > **A model on this computer** and **Settings > Models > Connect a server** ([desktop.md](desktop.md)) probe only `127.0.0.1` and add nothing until picked:
 
 | Port | Offered as |
 |---|---|
+| `7464` | **Ping** (reads live models or installed models on disk from `PING_HOME`, `%LOCALAPPDATA%\ping` on Windows, or `~/.ping` on macOS/Linux; works even when Ping is stopped; models default to `1` concurrent run) |
 | `8080` | **llama.cpp**, or **Pinecone** if its MCP server also answers on `8090` (picking Pinecone also registers its `pinecone` MCP server globally) |
 | `11434` | **Ollama** |
 | `1234` | **LM Studio** |

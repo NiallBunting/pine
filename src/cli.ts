@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,10 @@ import { ConfigError, defaultHome, delegatesText, effectiveMcp, loadConfig, main
 import { audit, levelOf } from "./security.ts";
 import { pineManual, showRead, showSearch } from "./manual.ts";
 import { modelKeys } from "./models.ts";
+import { controlBase, ensureDaemon, reachable } from "./service.ts";
 import { allSkillsWithExtensions, allUnreadSkills, listAllSkills } from "./skills.ts";
+import { readEvents } from "./tui/client.ts";
+import { cliOutput } from "./tui/text.ts";
 import { whenText } from "./timers.ts";
 import { expandHome, since } from "./util.ts";
 
@@ -43,7 +47,7 @@ Daemon
                                   and say on one line of JSON where it answers and with which token. A daemon
                                   it started runs until this command is ended or the command's input closes (--keep:
                                   only until it is ended)
-  pine dev-model [--port 7464] [--model haiku]
+  pine dev-model [--port 7125] [--model haiku]
                                   OpenAI-compatible model server backed by "claude -p" (development only)
   pine update [--check]           bring pine up to date (npm for an install, git for a checkout) with what the
                                   new version needs; --check only says whether there is something newer
@@ -66,7 +70,9 @@ Talking to a running daemon
   pine cancel <id>                stop a task
   pine state [key-pattern]        shared state
   pine approvals                  open approval requests
-  pine approve <id> [--always] | pine deny <id>     --always: do not ask again in that conversation
+  pine approve <id> [--always] [--persist] | pine deny <id>
+                                  --always: for that conversation; --persist: save as a rule
+  pine permissions [allow|ask|deny <action> <target> | remove <index>] [--agent <id>]
   pine reset <agent> [session]    forget a conversation (also clears the taint)
   pine storage                    how much pine's home holds and where, with what pine removes by itself
   pine storage tidy               remove now what the cleanup settings say goes
@@ -175,11 +181,11 @@ function client(cfg: PineConfig) {
 	if (!cfg.http) throw new Error("http is disabled in pine.json, so there is no control API to talk to");
 	const tokenFile = path.join(cfg.dataDir, "http-token");
 	const token = cfg.http.token ?? (fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, "utf8").trim() : "");
-	const base = `http://${cfg.http.host === "0.0.0.0" ? "127.0.0.1" : cfg.http.host}:${cfg.http.port}`;
-	const call = async (method: string, url: string, body?: unknown) => {
+	const base = controlBase(cfg);
+	const call = async (method: string, url: string, body?: unknown, signal?: AbortSignal) => {
 		let res: Response;
 		try {
-			res = await fetch(base + url, { method, headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+			res = await fetch(base + url, { method, signal, headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
 		} catch {
 			throw new Error(`no daemon answers on ${base}. Start it with "pine start".`);
 		}
@@ -187,7 +193,7 @@ function client(cfg: PineConfig) {
 		if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
 		return json;
 	};
-	return { base, token, get: (u: string) => call("GET", u), post: (u: string, b: unknown = {}) => call("POST", u, b) };
+	return { base, token, get: (u: string, signal?: AbortSignal) => call("GET", u, undefined, signal), post: (u: string, b: unknown = {}) => call("POST", u, b) };
 }
 
 const when = (ts: number) => new Date(ts).toLocaleString("sv-SE");
@@ -206,7 +212,7 @@ async function agentCommand(cfg: PineConfig, argv: string[], out: (v: unknown) =
 	const daemon = async () => {
 		try {
 			const api = client(cfg);
-			if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(5000) })).ok) return undefined;
+			if (!(await reachable(`${api.base}/health`, 5000))) return undefined;
 			await api.get("/status");
 			return api;
 		} catch {
@@ -364,7 +370,7 @@ async function mcpCommand(cfg: PineConfig, argv: string[], out: (v: unknown) => 
 	const live = async (body: unknown): Promise<boolean> => {
 		try {
 			const api = client(cfg);
-			if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(5000) })).ok) return false;
+			if (!(await reachable(`${api.base}/health`, 5000))) return false;
 			await api.post("/mcp", body);
 			return true;
 		} catch (e) {
@@ -444,7 +450,7 @@ async function installBrowser(): Promise<number> {
 	return spawnSync(process.execPath, [cli, "install", "chromium"], { stdio: "inherit" }).status ?? 1;
 }
 
-const COMMANDS = new Set(["acp", "agent", "agents", "approvals", "approve", "browser-install", "cancel", "check", "chrome", "deny", "dev-model", "emit", "events", "extensions", "help", "init", "kill", "killall", "list", "login", "logout", "manual", "mcp", "mode", "model", "reset", "schedules", "send", "service", "skills", "source", "sources", "start", "state", "status", "storage", "subscribe", "task", "tasks", "tui", "unsubscribe", "update", "version"]);
+const COMMANDS = new Set(["acp", "agent", "agents", "approvals", "approve", "browser-install", "cancel", "check", "chrome", "deny", "dev-model", "emit", "events", "extensions", "help", "init", "kill", "killall", "list", "login", "logout", "manual", "mcp", "mode", "model", "permissions", "reset", "schedules", "send", "service", "skills", "source", "sources", "start", "state", "status", "storage", "subscribe", "task", "tasks", "tui", "unsubscribe", "update", "version"]);
 
 /** Whether a first argument means a folder to open: something written as a path, or the name of a folder here that is not a command. */
 function folderArgument(word: string | undefined, cwd = process.cwd()): string | undefined {
@@ -461,6 +467,32 @@ function folderArgument(word: string | undefined, cwd = process.cwd()): string |
 	// Written as a path but not there: an error about the folder says more than "unknown command".
 	if (/^(\.{1,2}|~)($|\/)|\//.test(word)) throw new Error(`${word} is not a folder`);
 	return undefined;
+}
+
+const report = (text: string) => console.error(cliOutput(text, !!process.stderr.isTTY));
+
+/** One misbehaving extension or MCP client must not take every agent down with it. */
+function reportDaemonErrors(): void {
+	process.on("unhandledRejection", (e) => report(`${new Date().toISOString()} ERROR [pine] unhandled rejection: ${e instanceof Error ? (e.stack ?? e.message) : e}`));
+	process.on("uncaughtException", (e) => report(`${new Date().toISOString()} ERROR [pine] uncaught exception: ${e.stack ?? e.message}`));
+}
+
+/** Signals and the service's input closing can arrive together. Stop only once. */
+function stopOnSignal(close: () => Promise<void>, announce = false): () => void {
+	let stopping = false;
+	const stop = (sig?: string) => {
+		if (stopping) return;
+		stopping = true;
+		if (announce && sig) report(`\n${sig} received, stopping`);
+		setTimeout(() => process.exit(1), 10_000).unref();
+		void close().then(() => process.exit(0), (e) => {
+			report(String(e));
+			process.exit(1);
+		});
+	};
+	process.on("SIGINT", () => stop("SIGINT"));
+	process.on("SIGTERM", () => stop("SIGTERM"));
+	return () => stop();
 }
 
 async function main(): Promise<void> {
@@ -482,7 +514,7 @@ async function main(): Promise<void> {
 	if (folder) cmd = "tui";
 	else if (cmd === "tui") folder = folderArgument(rest[0]);
 	const home = path.resolve(expandHome(typeof flags.home === "string" ? flags.home : defaultHome()));
-	const out = (v: unknown) => console.log(typeof v === "string" ? v : JSON.stringify(v, null, 2));
+	const out = (v: unknown) => console.log(cliOutput(v, !!process.stdout.isTTY));
 
 	if (cmd === "help" || flags.help || (!cmd && !process.stdout.isTTY)) return out(HELP);
 
@@ -592,7 +624,7 @@ async function main(): Promise<void> {
 
 	if (cmd === "dev-model") {
 		const { startClaudeModel } = await import("./dev/claude-model.ts");
-		const server = await startClaudeModel({ port: Number(flags.port ?? 7464), model: typeof flags.model === "string" ? flags.model : "haiku", log: (l) => console.error(`${new Date().toISOString()} ${l}`) });
+		const server = await startClaudeModel({ port: Number(flags.port ?? 7125), model: typeof flags.model === "string" ? flags.model : "haiku", log: (l) => console.error(`${new Date().toISOString()} ${l}`) });
 		out(`claude -p model server on ${server.baseUrl} (model ids: claude-haiku, claude-sonnet, claude-opus). Ctrl-C to stop.`);
 		process.on("SIGINT", () => void server.close().then(() => process.exit(0)));
 		return;
@@ -634,11 +666,10 @@ async function main(): Promise<void> {
 	if (cmd === "service") {
 		// The answer is for a program: one line of JSON on stdout, whatever happens, and nothing else there.
 		const say = (o: unknown) => process.stdout.write(`${JSON.stringify(o)}\n`);
-		let service: Awaited<ReturnType<typeof import("./service.ts").ensureDaemon>>;
+		let service: Awaited<ReturnType<typeof ensureDaemon>>;
 		try {
 			if (!fs.existsSync(path.join(home, "pine.json"))) throw new Error(`there is no pine home at ${home} yet. Create one with: pine init${home === defaultHome() ? "" : ` ${home}`}`);
 			const cfg = loadConfig(home);
-			const { ensureDaemon } = await import("./service.ts");
 			service = await ensureDaemon(cfg);
 			// The version of the daemon handed on, which is this pine's only when it started it here.
 			say({ base: service.base, token: service.token, mode: service.mode, started: service.started, home: cfg.home, version: service.version });
@@ -648,17 +679,8 @@ async function main(): Promise<void> {
 		}
 		// A daemon that runs already goes on without this command.
 		if (!service.started) process.exit(0);
-		process.on("unhandledRejection", (e) => console.error(`${new Date().toISOString()} ERROR [pine] unhandled rejection: ${e instanceof Error ? (e.stack ?? e.message) : e}`));
-		process.on("uncaughtException", (e) => console.error(`${new Date().toISOString()} ERROR [pine] uncaught exception: ${e.stack ?? e.message}`));
-		let stopping = false;
-		const stop = () => {
-			if (stopping) return;
-			stopping = true;
-			void service.stop().then(() => process.exit(0));
-			setTimeout(() => process.exit(1), 10_000).unref();
-		};
-		process.on("SIGINT", stop);
-		process.on("SIGTERM", stop);
+		reportDaemonErrors();
+		const stop = stopOnSignal(() => service.stop());
 		// The program that started this holds its input open for as long as it lives. When that
 		// closes, the program is gone, however it went, and its daemon is not left behind. A
 		// terminal's input is a person's: there Ctrl-C ends it.
@@ -685,7 +707,7 @@ async function main(): Promise<void> {
 		const daemon = async (pathname: string, body: unknown) => {
 			try {
 				const api = client(cfg);
-				if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(800) })).ok) return false;
+				if (!(await reachable(`${api.base}/health`))) return false;
 				await api.post(pathname, body);
 				return true;
 			} catch (e) {
@@ -728,7 +750,7 @@ async function main(): Promise<void> {
 			const told = await (async () => {
 				try {
 					const api = client(cfg);
-					if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(800) })).ok) return undefined;
+					if (!(await reachable(`${api.base}/health`))) return undefined;
 					return (await api.post("/models/refresh", { provider: rest[0] })) as { chosen?: string };
 				} catch {
 					return undefined;
@@ -740,7 +762,7 @@ async function main(): Promise<void> {
 			await logout(cfg, rest[0]);
 			try {
 				const api = client(cfg);
-				if ((await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(800) })).ok) await api.post("/models/refresh");
+				if (await reachable(`${api.base}/health`)) await api.post("/models/refresh");
 			} catch {}
 		}
 		return;
@@ -751,14 +773,14 @@ async function main(): Promise<void> {
 	if (cmd === "agent") return agentCommand(cfg, process.argv.slice(process.argv.indexOf("agent") + 1), out);
 
 	if (cmd === "model") {
-		const { addModelServer, checkServerName, listModelServers, lookAt, modelKeyName, removeModelServer, serverUrl } = await import("./models.ts");
+		const { addModelServer, checkServerName, listModelServers, lookAt, modelKeyName, removeModelServer, serverUrl, setDefaultLimits } = await import("./models.ts");
 		const sub = rest.shift() ?? "list";
 		const sized = (m: { contextWindow?: number; images: boolean; reasoning: boolean }) => `${m.contextWindow ? `${m.contextWindow} tokens of context` : "context not given"}, ${m.images ? "text and pictures" : "text"}${m.reasoning ? ", thinks" : ""}`;
 		// A running daemon reads the file again at once; without one it is read at the next start.
 		const refreshed = async (): Promise<boolean> => {
 			try {
 				const api = client(cfg);
-				if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(5000) })).ok) return false;
+				if (!(await reachable(`${api.base}/health`, 5000))) return false;
 				await api.post("/models/refresh");
 				return true;
 			} catch {
@@ -801,6 +823,7 @@ async function main(): Promise<void> {
 			}
 			const context = flags.context === undefined ? undefined : Number(flags.context);
 			const models = addModelServer(cfg.home, { name, baseUrl, key, models: look.models, context, images: typeof flags.images === "boolean" ? flags.images : undefined, reasoning: typeof flags.reasoning === "boolean" ? flags.reasoning : undefined });
+			if (look.ping) setDefaultLimits(cfg, models, 1);
 			const live = await refreshed();
 			out(`Added "${name}" at ${baseUrl}`);
 			for (const m of listModelServers(cfg.home).find((s) => s.name === name)?.models ?? []) out(`    ${name}/${m.id}  ${sized(m)}`);
@@ -903,9 +926,7 @@ async function main(): Promise<void> {
 			// What that means for this agent, so that nobody has to read code to know.
 			const open = unsandboxed(levelOf(a));
 			const reach = open ? "your whole account and the network" : `the agent's own folder${a.sandbox.network ? " and the network" : ""}`;
-			const after = cfg.security.taint === "off" ? "nothing changes" : "it keeps that; you are asked before it sends something out";
 			out(`  reaches    ${reach}`);
-			out(`  after outside content: ${a.mode === "bypass" && cfg.security.bypassWhenTainted ? "nothing changes (bypass)" : after}`);
 			out(`  sandbox    ${open ? `off in ${levelOf(a)} mode; on for runs that events from outside start` : `on, network ${a.sandbox.network ? "allowed" : "blocked"}`}; untrusted events: ${a.untrusted === false ? "refused" : a.untrusted.tools.join(", ") || "no tools"}`);
 		}
 		const keys = modelKeys(cfg.home).problems;
@@ -925,17 +946,9 @@ async function main(): Promise<void> {
 
 	if (cmd === "start") {
 		const { startPine } = await import("./pine.ts");
-		// One misbehaving extension or MCP client must not take every agent down with it.
-		process.on("unhandledRejection", (e) => console.error(`${new Date().toISOString()} ERROR [pine] unhandled rejection: ${e instanceof Error ? (e.stack ?? e.message) : e}`));
-		process.on("uncaughtException", (e) => console.error(`${new Date().toISOString()} ERROR [pine] uncaught exception: ${e.stack ?? e.message}`));
+		reportDaemonErrors();
 		const pine = await startPine({ config: cfg });
-		const stop = (sig: string) => {
-			console.error(`\n${sig} received, stopping`);
-			void pine.stop().then(() => process.exit(0));
-			setTimeout(() => process.exit(1), 10_000).unref();
-		};
-		process.on("SIGINT", () => stop("SIGINT"));
-		process.on("SIGTERM", () => stop("SIGTERM"));
+		stopOnSignal(() => pine.stop(), true);
 		return;
 	}
 
@@ -967,14 +980,9 @@ async function main(): Promise<void> {
 			for (const e of events) out(line(e));
 			if (!flags.follow) return;
 			const res = await fetch(`${api.base}/events/stream${qs({ topic: flags.topic })}`, { headers: { authorization: `Bearer ${api.token}` } });
-			let buf = "";
-			for await (const chunk of res.body as any) {
-				buf += Buffer.from(chunk).toString("utf8");
-				for (let i = buf.indexOf("\n\n"); i >= 0; i = buf.indexOf("\n\n")) {
-					const block = buf.slice(0, i);
-					buf = buf.slice(i + 2);
-					if (block.startsWith("data: ")) out(line(JSON.parse(block.slice(6))));
-				}
+			for await (const event of readEvents(res)) {
+				out(line(event));
+				if (process.stdout.writableNeedDrain) await once(process.stdout, "drain");
 			}
 			return;
 		}
@@ -1034,7 +1042,39 @@ async function main(): Promise<void> {
 		}
 		case "approve":
 		case "deny":
-			return out(await api.post(`/approvals/${rest[0]}`, { allow: cmd === "approve", always: flags.always === true }));
+			return out(await api.post(`/approvals/${rest[0]}`, { allow: cmd === "approve", always: flags.always === true, persist: flags.persist === true }));
+		case "permissions": {
+			const sub = rest[0];
+			const scope = typeof flags.agent === "string" && flags.agent.trim() ? flags.agent.trim() : "global";
+			if (!sub) {
+				const list = (await api.get("/permissions")) as { global: Array<{ action: string; target: string; effect: string }>; agents: Record<string, Array<{ action: string; target: string; effect: string }>> };
+				const show = (title: string, rules: Array<{ action: string; target: string; effect: string }>) => {
+					out(`${title}:`);
+					if (!rules.length) return out("  (none)");
+					rules.forEach((r, i) => out(`  ${i}: ${r.effect.padEnd(5)} ${r.action}  ${r.target}`));
+				};
+				if (scope !== "global") show(`Agent ${scope}`, list.agents[scope] ?? []);
+				else {
+					show("Global", list.global);
+					for (const [id, rules] of Object.entries(list.agents)) if (rules.length) show(`Agent ${id}`, rules);
+				}
+				return;
+			}
+			if (sub === "allow" || sub === "ask" || sub === "deny") {
+				const action = rest[1];
+				const target = rest.slice(2).join(" ");
+				if (!action || !target) throw new Error("usage: pine permissions allow|ask|deny <action> <target> [--agent <id>]");
+				const next = await api.post("/permissions", { scope, add: { action, target, effect: sub } });
+				return out(next);
+			}
+			if (sub === "remove" || sub === "rm") {
+				const idx = Number(rest[1]);
+				if (!Number.isInteger(idx) || idx < 0) throw new Error("usage: pine permissions remove <index> [--agent <id>]");
+				const next = await api.post("/permissions", { scope, remove: idx });
+				return out(next);
+			}
+			throw new Error("usage: pine permissions [allow|ask|deny <action> <target> | remove <index>] [--agent <id>]");
+		}
 		case "mode": {
 			if (!rest[0]) throw new Error("usage: pine mode <agent> [auto|safe|manual|bypass|plan]");
 			if (rest[1]) return out(await api.post(`/agents/${rest[0]}/mode`, { mode: rest[1] }));
@@ -1101,7 +1141,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((e) => {
-	console.error(e instanceof ConfigError ? e.message : `pine: ${e instanceof Error ? e.message : e}`);
+	report(e instanceof ConfigError ? e.message : `pine: ${e instanceof Error ? e.message : e}`);
 	process.exit(1);
 });
 
@@ -1149,11 +1189,11 @@ async function acpCommand(cfg: PineConfig, rest: string[], flags: Record<string,
 	const daemon = async (route: string, body: unknown): Promise<any> => {
 		try {
 			const api = client(cfg);
-			if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(800) })).ok) return undefined;
+			if (!(await reachable(`${api.base}/health`))) return undefined;
+			return api.post(route, body);
 		} catch {
 			return undefined;
 		}
-		return client(cfg).post(route, body);
 	};
 	/** Ask the program what it is: through the daemon where one runs, else here. */
 	const probe = async (which: string) => {
@@ -1194,17 +1234,26 @@ async function acpCommand(cfg: PineConfig, rest: string[], flags: Record<string,
 		const local = typeof flags.local === "string" ? path.resolve(expandHome(flags.local)) : undefined;
 		const shown = progressLine();
 		// While a daemon installs it, what it is at is asked of the daemon.
-		const watch = setInterval(() => {
-			Promise.resolve()
-				.then(() => client(cfg).get("/acp"))
-				.then((l: any) => l.progress?.[which] && shown(l.progress[which]))
-				.catch(() => {});
+		const progress = new AbortController();
+		let polling = false;
+		const watch = setInterval(async () => {
+			if (polling) return;
+			polling = true;
+			try {
+				const info = await client(cfg).get("/acp", progress.signal);
+				if (!progress.signal.aborted && info.progress?.[which]) shown(info.progress[which]);
+			} catch {
+				// Progress is optional; the install reports its own errors.
+			} finally {
+				polling = false;
+			}
 		}, 500);
 		let told: any;
 		try {
 			told = await daemon("/acp/add", { id: which, any: flags.any === true, scripts: flags.scripts === true, ...(local !== undefined ? { local } : {}), ...(extraArgs !== undefined ? { args: extraArgs } : {}) });
 		} finally {
 			clearInterval(watch);
+			progress.abort();
 			shown();
 		}
 		if (told) {
@@ -1233,7 +1282,7 @@ async function acpCommand(cfg: PineConfig, rest: string[], flags: Record<string,
 		const told: any = await (async () => {
 			try {
 				const api = client(cfg);
-				if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(800) })).ok) return undefined;
+				if (!(await reachable(`${api.base}/health`))) return undefined;
 				return await api.get("/acp");
 			} catch {
 				return undefined;

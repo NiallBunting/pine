@@ -72,7 +72,7 @@ Most `defaults.*`, `limits.*`, `cleanup.*`, `security.*`, and `ui.*` settings ch
 | `dataDir` | `data` | Directory for DB, media, logs, received source files, undo snapshots, and `http-token`. |
 | `defaults.model` | unset | Default `provider/model-id` for agents without `model`. First connected model sets it in a new home ([operations.md](operations.md)). |
 | `defaults.thinking` | `medium` | Reasoning level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Ignored by non-reasoning models. |
-| `defaults.mode` | unset | Default mode: `auto`, `safe`, `manual`, `bypass`, `plan`. Unset: `auto` for main, `safe` for others. With `plan`, underlying level is `auto` (main) / `safe` (others). Without an OS sandbox, unset-mode agents run in `auto`. |
+| `defaults.mode` | unset | Default mode for owner conversations: `auto`, `safe`, `manual`, `bypass`, `plan`. Unset: `auto` for all agents. Unattended untrusted (`~u`) runs always use `safe`. |
 | `defaults.judge` | unset | Goal-mode judge model (`provider/model-id`); unset uses the agent's model ([agents.md](agents.md)). |
 | `defaults.checker` | unset | Swarm answer-checker model (`provider/model-id`); unset uses the agent's model. `/swarm` fails if missing ([boards.md](boards.md)). |
 | `defaults.introduce` | `true` | Each agent introduces itself once in its first reply to you ([agents.md](agents.md)). |
@@ -90,12 +90,12 @@ Most `defaults.*`, `limits.*`, `cleanup.*`, `security.*`, and `ui.*` settings ch
 
 | Key | Default | Meaning |
 |---|---|---|
-| `limits.maxConcurrentRuns` | `8` | Max active model runs across all agents (range 1–64). Waiting runs release their slot. Match `-np` on local servers or use `limits.models`. |
+| `limits.maxConcurrentRuns` | `8` | Shared limit on active runs for models without a `limits.models` entry (`pine.json`: any positive integer; `set_setting`: 1–64). Waiting runs release their slot. Match `-np` on local servers. |
 | `limits.maxBackgroundPerAgent` | `2` | Max concurrent unattended background event runs per agent (daemon-wide cap is `max(1, floor(maxConcurrentRuns / 2))`). |
 | `limits.backgroundTimeoutSec` | `600` | Max seconds for unattended background event runs (further capped by `taskTimeoutSec`). |
 | `limits.models` | `{}` | Per-model concurrency `{ "provider/model-id": <1..64> }`, each with its own queue. Also edited via `configure_model` (`runs`) or Settings > Models; dropped when the model or server is removed. |
-| `limits.maxSubagents` | `4` | Default `subagents.maxParallel` per conversation (range 1–32). |
-| `limits.maxPoolTasks` | `100` | Max tasks in one pool `subagent` call (range 1–1000; [boards.md](boards.md)). |
+| `limits.maxSubagents` | `4` | Default `subagents.maxParallel` per conversation (`pine.json`: any positive integer; `set_setting`: 1–32). |
+| `limits.maxPoolTasks` | `100` | Maximum tasks per `subagent` [pool call](boards.md#sub-agent-pools) (`pine.json`: any positive integer; `set_setting`: 1–1000). |
 | `limits.maxDelegationDepth` | `3` | Max depth of chained `delegate` calls. |
 | `limits.maxDownloadMb` | `200` | Max download size in MB for `download` (range 1–100000). |
 | `limits.maxEventHops` | `8` | Events beyond this hop count from an outside trigger are not routed. |
@@ -138,15 +138,15 @@ Legacy aliases read when the matching `cleanup.*` key is unset: `limits.conversa
 | Key | Default | Meaning |
 |---|---|---|
 | `security.approvalTimeout` | `5m` | Duration before an unanswered approval counts as denied (`question` calls wait indefinitely). |
-| `security.taint` | `session` | Outside-content tracking lifetime: `session` (until reset), `run` (until task ends), `off` ([security.md](security.md)). |
-| `security.taintTools` | `[]` | Tool-name globs whose results taint a session, besides MCP servers with `taints: true`. |
-| `security.bypassWhenTainted` | `false` | Keep `bypass` mode after outside content; `false` drops tainted `bypass` sessions back to `auto` checks. |
 | `security.unattendedApproval` | `"deny"` | Unattended background event approval handling: `"deny"` fails fast and emits `approval/blocked`; `"ask"` opens a normal approval prompt. |
 | `security.askAccess` | `true` | Auto-prompt when a sandboxed call hits a blocked path or network; `false` requires explicit `request_access` ([security.md](security.md)). |
+| `permissions` | `[]` | Top-level array of ordered global permission rules `[{ "action", "target", "effect": "allow" \| "ask" \| "deny" }]`. Evaluated before per-agent `permissions`; last matching rule wins ([security.md](security.md)). |
 | `ui.theme` | `pmndre` | Pine app theme: filename in `themes/` without `.json` (max 2 MB; [desktop.md](desktop.md)). |
 | `ui.view` | `overview` | Pine app panel view: filename in `views/` without `.ts` or `.js` (`.ts` wins over `.js`, max 1 MB), or `"off"` to hide the panel. Falls back to first valid view if `overview` is absent ([views.md](views.md)). |
 | `ui.toolCalls` | `standard` | Live tool-call display in TUI, Pine app, and web client: `compact` (summary only), `standard` (summary + last 6), `extended` (summary + all). Folds to one line after the turn ([tui.md](tui.md)). |
 | `providers.hidden` | `[]` | Provider ids (for example `["openrouter"]`) kept out of model pickers, `/model`, `pine model list`, and the `models` tool, even when signed in or set via an environment variable. Survives sign-out and re-sign-in; in-use models stay visible and flagged via `modelProblem`. |
+
+Legacy keys `security.taint`, `security.taintTools`, and `security.bypassWhenTainted` are accepted for config compatibility and ignored on owner chats (`security.taint` and `security.bypassWhenTainted` are removed from `set_setting`).
 
 ### HTTP, tools, and automation
 
@@ -210,7 +210,7 @@ Every key is optional (`{}` is valid). Dotted keys are nested objects. Edit via 
 |---|---|---|
 | `readConversations` | unset | Extra agent IDs whose conversations this agent can list and read without delegation. Set in agent.json, e.g. `["main", "research"]`. Use `["*"]` for all agents including main and future agents, or select agents in Permissions. Even `[]` excludes this reader from wildcard delegation to protect its history. |
 | `delegates` | `["*"]` | Agents it may delegate to (`*` excludes main and agents with `readConversations`. Name them explicitly to include them. `[]` hides `delegate`). Runs at the stricter of caller and callee mode. |
-| `subagents` | enabled (`maxParallel`: `limits.maxSubagents`, `mcp`: `true`, `wait`: `defaults.subagentWait`) | `false`, or `{ "enabled"?, "maxParallel"?, "tools"?, "mcp"?, "wait"? }`: `tools` narrows theirs; `mcp: false` strips MCP servers; `wait` (`agent`, `always`, `never`) overrides `defaults.subagentWait`. |
+| `subagents` | enabled (`maxParallel`: `limits.maxSubagents`, `mcp`: `true`, `wait`: `defaults.subagentWait`) | `true` for defaults, `false` to disable, or `{ "enabled"?, "maxParallel"?, "tools"?, "mcp"?, "wait"? }`. `maxParallel` accepts any positive integer, including a value from `"${NAME}"`. `tools` restricts which tools sub-agents can use; `mcp: false` excludes MCP servers; `wait` (`agent`, `always`, `never`) overrides `defaults.subagentWait`. |
 | `publish` | `[]` | Topic patterns allowed for `publish_event` (`+` single level, trailing `#` only; empty hides tool). |
 | `listen` | `[]` | Non-pine topic patterns (owner topics, `hook/<name>`) this agent's own routes may hear. Rejects `#`, `+`, or prefixes `approval`, `agent`, `pine`, `state`, `timer`, `board`, `question`, `source`, `out` ([events.md](events.md)). |
 | `state.read` | `["#"]` | Shared state key patterns this agent may read. |
@@ -221,18 +221,19 @@ Every key is optional (`{}` is valid). Dotted keys are nested objects. Edit via 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `mode` | `defaults.mode`, else `auto` (main) / `safe` (others) | `auto` (owner account, unsandboxed), `safe` (sandboxed), `manual` (sandboxed, asks before every change/send), `bypass` (unsandboxed, never asks), `plan` (read-only). Pine's home stays closed in every mode ([security.md](security.md)). |
+| `mode` | `defaults.mode`, else `auto` | Owner-chat mode: `auto` (owner account, unsandboxed; default for all agents), `safe` (sandboxed), `manual` (sandboxed, asks before every change/send), `bypass` (unsandboxed, skips routine/red-line prompts), `plan` (read-only). Unattended untrusted (`~u`) runs always use `safe`; pine's home stays closed in every mode ([security.md](security.md)). |
+| `permissions` | `[]` | Ordered per-agent permission rules `[{ "action", "target", "effect": "allow" \| "ask" \| "deny" }]`, evaluated after global `pine.json` rules; last matching rule wins. Saved automatically by "Always allow" ([security.md](security.md)). |
 | `sandbox.network` | `false` | Allow sandboxed shell commands to reach the network (local network and localhost included). |
 | `sandbox.read` | `[]` | Extra readable folders inside the sandbox. |
 | `sandbox.write` | `[]` | Extra writable folders inside the sandbox. |
 | `sandbox.sharedTmp` | `true` | Allow `/tmp` and user temp dir inside the sandbox. |
 | `sandbox.env` | `{}` | Extra shell environment variables (no secrets: agent-readable). |
 | `trustWorkspace` | `false` | `true` lets pi load `.pi/extensions`, `.pi/settings.json`, and workspace skills (runs code in the daemon with owner rights). |
-| `approve` | `[]` | Tool calls always requiring approval: `"tool"` or `"tool:argument-glob"` (e.g. `"bash:*git push*"`). |
-| `approveWhenTainted` | `["publish_event", "send"]` | Calls requiring approval after outside content. Owner-only `send` (e.g. Telegram) is exempt unless listed in `approve`. |
-| `allowWhenTainted` | `[]` | Persistent tainted-run allowlist for `send`, `publish_event`, and non-app MCP tools (survives restarts and `fresh` sessions). Never bypasses critical actions, own files, `approve`, `approve: "always"`, `manual` mode, `delegate`, `ask_conversation`, or `subscribe`. |
+| `approve` | `[]` | Tool calls always requiring approval outside `bypass` (no "Always here" or "Always allow"): `"tool"` or `"tool:argument-glob"` (e.g. `"bash:*git push*"`). |
 | `unattendedApproval` | inherits `security.unattendedApproval` | Per-agent override (`"deny"` or `"ask"`) for unattended background event runs hitting an approval gate. |
-| `untrusted` | read-only profile | Profile for untrusted runs: `{ "tools": ["read","grep","find","ls"], "mcp": [], "delegates": [], "publish": [], "stateWrite": false, "subagents": false, "board": false }`, or `false` to refuse them ([security.md](security.md)). |
+| `untrusted` | read-only profile | Profile for unattended `~u` runs: `{ "tools": ["read","grep","find","ls"], "mcp": [], "delegates": [], "publish": [], "stateWrite": false, "subagents": false, "board": false }`, or `false` to refuse them ([security.md](security.md)). |
+
+Legacy keys `approveWhenTainted` and `allowWhenTainted` are accepted for config compatibility and ignored on owner chats (use `permissions` for persistent allow/ask/deny rules).
 
 ### Agent cleanup
 
